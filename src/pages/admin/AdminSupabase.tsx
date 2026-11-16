@@ -73,13 +73,29 @@ export const AdminSupabase: React.FC = () => {
           <div className="p-4 bg-[#1C1B1A] border border-[#33302C] space-y-3">
             <h4 className="text-xs uppercase tracking-wider text-[#DFC27D] font-medium flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4" />
-              <span>How to connect your Cloud Supabase project</span>
+              <span>Step-by-Step Supabase & Vercel Setup</span>
             </h4>
-            <ol className="text-xs text-[#8A7E72] list-decimal list-inside space-y-1.5 font-light">
-              <li>Create a new project at <strong>supabase.com</strong>.</li>
-              <li>Open the <strong>SQL Editor</strong> in your Supabase dashboard and run the schema script provided below.</li>
-              <li>Provide the environment variables <code className="text-[#DFC27D] bg-[#242220] px-1 py-0.5 font-mono">SUPABASE_URL</code> and <code className="text-[#DFC27D] bg-[#242220] px-1 py-0.5 font-mono">SUPABASE_KEY</code>.</li>
-              <li>The application will automatically synchronize all catalogue items, sections, and inquiries to your cloud tables!</li>
+            <ol className="text-xs text-[#8A7E72] list-decimal list-inside space-y-2 font-light">
+              <li>
+                <strong>Create Supabase Project:</strong> Go to <span className="text-[#DFC27D]">supabase.com</span>, create a project, and navigate to the <strong>SQL Editor</strong>.
+              </li>
+              <li>
+                <strong>Run Idempotent SQL Migration:</strong> Copy and run the SQL script below to create tables, security definer functions, and Row Level Security policies.
+              </li>
+              <li>
+                <strong>Create Admin User:</strong> In Supabase Dashboard, go to <strong>Authentication &gt; Users</strong> and click <em>Add User</em>. Copy the generated User UUID and run this quick SQL in the SQL Editor:
+                <div className="mt-1.5 p-2 bg-[#242220] text-[#DFC27D] font-mono text-[11px] select-all overflow-x-auto border border-[#33302C]">
+                  INSERT INTO admin_users (id, email, role, is_active) VALUES ('YOUR_USER_UUID', 'your_email@domain.com', 'super_admin', true);
+                </div>
+              </li>
+              <li>
+                <strong>Configure Environment Variables in Vercel:</strong> In your Vercel Project Settings &gt; Environment Variables, add:
+                <ul className="list-disc list-inside mt-1 ml-2 space-y-0.5">
+                  <li><code className="text-[#DFC27D] bg-[#242220] px-1 py-0.5 font-mono">SUPABASE_URL</code> (Found in Supabase Project Settings &gt; API &gt; Project URL)</li>
+                  <li><code className="text-[#DFC27D] bg-[#242220] px-1 py-0.5 font-mono">SUPABASE_SERVICE_ROLE_KEY</code> (Found in Supabase Project Settings &gt; API &gt; service_role secret)</li>
+                </ul>
+                <p className="mt-1 text-[11px] text-[#A69B8F]">Note: The service role key is processed strictly on the backend server and is never exposed to the client or browser.</p>
+              </li>
             </ol>
           </div>
         )}

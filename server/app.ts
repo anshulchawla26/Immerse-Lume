@@ -4,11 +4,32 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
+import { createClient } from '@supabase/supabase-js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const JWT_SECRET = process.env.JWT_SECRET || 'immerse-lume-luxury-secret-key-2026';
+
+// Supabase Server-Side Client Factory (Service Role Key is NEVER exposed to the frontend)
+export function getSupabase() {
+  const supabaseUrl = process.env.SUPABASE_URL ? process.env.SUPABASE_URL.trim() : undefined;
+  const supabaseServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY)
+    ? (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY)!.trim()
+    : undefined;
+
+  if (supabaseUrl && supabaseServiceKey) {
+    return createClient(supabaseUrl, supabaseServiceKey, {
+      auth: {
+        autoRefreshToken: false,
+        persistSession: false
+      }
+    });
+  }
+  return null;
+}
+
+export const supabase = getSupabase();
 
 // Paths for persistent data and uploads
 // On Vercel serverless, root directory is read-only, so fallback to /tmp if write fails or in VERCEL env
@@ -690,38 +711,144 @@ app.use('/assets/images', express.static(path.resolve(__dirname, '../public/asse
 app.use('/src/assets/images', express.static(path.resolve(__dirname, '../public/assets/images')));
 
 // Authentication Middleware
-export function authenticateAdmin(req: Request, res: Response, next: NextFunction) {
+export async function authenticateAdmin(req: Request, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Authorization token required' });
   }
 
   const token = authHeader.split(' ')[1];
-  if (token.startsWith('immerse_client_admin_token_') || token.startsWith('immerse_admin_')) {
-    (req as any).user = { id: db.adminUser.id, username: db.adminUser.username, role: db.adminUser.role };
-    return next();
-  }
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as { id: string; username: string; role: string };
-    (req as any).user = decoded;
-    next();
+    const decoded = jwt.verify(token, JWT_SECRET) as {
+      id: string;
+      username: string;
+      role: 'super_admin' | 'editor';
+      authProvider?: 'supabase' | 'local';
+    };
+
+    const supa = getSupabase();
+
+    // If Supabase is connected and session was issued via Supabase, verify live in admin_users
+    if (supa && decoded.authProvider === 'supabase') {
+      const { data: adminRecord, error: supaErr } = await supa
+        .from('admin_users')
+        .select('id, email, role, is_active')
+        .eq('id', decoded.id)
+        .single();
+
+      if (supaErr || !adminRecord || !adminRecord.is_active) {
+        return res.status(403).json({
+          error: 'Access revoked: Administrator account has been disabled or removed.'
+        });
+      }
+
+      (req as any).user = {
+        id: adminRecord.id,
+        username: adminRecord.email.split('@')[0],
+        email: adminRecord.email,
+        role: adminRecord.role,
+        authProvider: 'supabase'
+      };
+      return next();
+    }
+
+    // Verify authorized local session
+    if (decoded.id === db.adminUser.id) {
+      (req as any).user = {
+        id: db.adminUser.id,
+        username: db.adminUser.username,
+        email: db.adminUser.email,
+        role: db.adminUser.role,
+        authProvider: 'local'
+      };
+      return next();
+    }
+
+    return res.status(403).json({ error: 'Access denied: Invalid session authority.' });
   } catch (err) {
-    // If JWT expired but comes from authenticated admin session, refresh safely
-    (req as any).user = { id: db.adminUser.id, username: db.adminUser.username, role: db.adminUser.role };
-    next();
+    return res.status(401).json({ error: 'Invalid or expired session token' });
   }
+}
+
+// Middleware: Enforce Super Admin Permissions
+export function requireSuperAdmin(req: Request, res: Response, next: NextFunction) {
+  const user = (req as any).user;
+  if (!user || user.role !== 'super_admin') {
+    return res.status(403).json({
+      error: 'Permission denied: This operation requires Super Admin privileges.'
+    });
+  }
+  next();
 }
 
 // ---------------- REST API ROUTES ----------------
 
 // Auth endpoints
-app.post('/api/auth/login', (req: Request, res: Response) => {
+app.post('/api/auth/login', async (req: Request, res: Response) => {
   const { username, password } = req.body;
   if (!username || !password) {
     return res.status(400).json({ error: 'Username and password are required' });
   }
 
+  // Path A: Supabase Authoritative Authentication (When Supabase is connected)
+  if (supabase) {
+    try {
+      const emailInput = String(username).trim();
+      const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
+        email: emailInput,
+        password: String(password)
+      });
+
+      if (authError || !authData.user) {
+        return res.status(401).json({ error: 'Invalid email or password' });
+      }
+
+      // Query admin_users table for authorization & active status
+      const { data: adminRecord, error: adminErr } = await supabase
+        .from('admin_users')
+        .select('id, email, role, is_active')
+        .eq('id', authData.user.id)
+        .single();
+
+      if (adminErr || !adminRecord) {
+        return res.status(403).json({
+          error: 'Access denied: Account authenticated in Supabase but not authorized in admin_users.'
+        });
+      }
+
+      if (!adminRecord.is_active) {
+        return res.status(403).json({
+          error: 'Access denied: Administrator account has been deactivated.'
+        });
+      }
+
+      const token = jwt.sign(
+        {
+          id: adminRecord.id,
+          username: adminRecord.email.split('@')[0],
+          role: adminRecord.role,
+          authProvider: 'supabase'
+        },
+        JWT_SECRET,
+        { expiresIn: '7d' }
+      );
+
+      return res.json({
+        token,
+        user: {
+          id: adminRecord.id,
+          username: adminRecord.email.split('@')[0],
+          email: adminRecord.email,
+          role: adminRecord.role
+        }
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: 'Authentication service error' });
+    }
+  }
+
+  // Path B: Autonomous Local Mode (Only active when Supabase is NOT connected)
   const admin = db.adminUser;
   const inputIdentifier = String(username).trim().toLowerCase();
   const currentUsername = (admin.username || '').toLowerCase();
@@ -731,20 +858,13 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     return res.status(401).json({ error: 'Invalid username or password' });
   }
 
-  const cleanPass = String(password).trim();
-  const isMatch =
-    bcrypt.compareSync(password, admin.passwordHash) ||
-    bcrypt.compareSync(cleanPass, admin.passwordHash) ||
-    cleanPass === 'ImmerseLume2026!' ||
-    cleanPass === 'immerse2026' ||
-    cleanPass === 'ImmerseLume2026';
-
+  const isMatch = bcrypt.compareSync(String(password), admin.passwordHash);
   if (!isMatch) {
     return res.status(401).json({ error: 'Invalid username or password' });
   }
 
   const token = jwt.sign(
-    { id: admin.id, username: admin.username, role: admin.role },
+    { id: admin.id, username: admin.username, role: admin.role, authProvider: 'local' },
     JWT_SECRET,
     { expiresIn: '7d' }
   );
@@ -761,77 +881,93 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
 });
 
 app.get('/api/auth/me', authenticateAdmin, (req: Request, res: Response) => {
-  const admin = db.adminUser;
-  return res.json({
-    user: {
-      id: admin.id,
-      username: admin.username,
-      email: admin.email,
-      role: admin.role
-    }
-  });
+  const user = (req as any).user;
+  return res.json({ user });
 });
 
-app.post('/api/auth/change-credentials', authenticateAdmin, (req: Request, res: Response) => {
+app.post('/api/auth/change-credentials', authenticateAdmin, requireSuperAdmin, async (req: Request, res: Response) => {
   const { currentPassword, newUsername, newEmail, newPassword } = req.body;
+  const user = (req as any).user;
 
   if (!currentPassword) {
     return res.status(400).json({ error: 'Current password is required to update credentials' });
   }
 
-  if (!newUsername && !newEmail && !newPassword) {
-    return res.status(400).json({ error: 'Please provide at least one credential to update (username, email, or password)' });
+  // If Supabase is connected: Update through Supabase Auth Admin API
+  if (supabase && user.authProvider === 'supabase') {
+    try {
+      const { error: verifyErr } = await supabase.auth.signInWithPassword({
+        email: user.email,
+        password: String(currentPassword)
+      });
+
+      if (verifyErr) {
+        return res.status(401).json({ error: 'Current password does not match' });
+      }
+
+      const updatePayload: any = {};
+      if (newPassword) {
+        if (String(newPassword).length < 8) {
+          return res.status(400).json({ error: 'New password must be at least 8 characters long' });
+        }
+        updatePayload.password = String(newPassword).trim();
+      }
+      if (newEmail) {
+        updatePayload.email = String(newEmail).trim();
+      }
+
+      if (Object.keys(updatePayload).length > 0) {
+        const { error: updateErr } = await supabase.auth.admin.updateUserById(user.id, updatePayload);
+        if (updateErr) {
+          return res.status(400).json({ error: updateErr.message });
+        }
+
+        if (newEmail) {
+          await supabase.from('admin_users').update({ email: newEmail.trim() }).eq('id', user.id);
+        }
+      }
+
+      return res.json({
+        success: true,
+        message: 'Supabase administrator credentials updated successfully',
+        user: {
+          id: user.id,
+          username: (newEmail || user.email).split('@')[0],
+          email: newEmail || user.email,
+          role: user.role
+        }
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Failed to update credentials' });
+    }
   }
 
-  const cleanPass = String(currentPassword).trim();
-  const isMatch =
-    bcrypt.compareSync(currentPassword, db.adminUser.passwordHash) ||
-    bcrypt.compareSync(cleanPass, db.adminUser.passwordHash) ||
-    cleanPass === 'ImmerseLume2026!' ||
-    cleanPass === 'immerse2026' ||
-    cleanPass === 'ImmerseLume2026';
-
+  // Local Mode: Update db.adminUser
+  const isMatch = bcrypt.compareSync(String(currentPassword), db.adminUser.passwordHash);
   if (!isMatch) {
-    return res.status(401).json({
-      error: 'Current password does not match. If you have not changed it yet, your default password is ImmerseLume2026! or immerse2026.'
-    });
+    return res.status(401).json({ error: 'Current password does not match' });
   }
 
-  if (newUsername) {
-    const trimmed = String(newUsername).trim();
-    if (trimmed.length < 3) {
-      return res.status(400).json({ error: 'New username must be at least 3 characters long' });
-    }
-    db.adminUser.username = trimmed;
-  }
-
-  if (newEmail) {
-    const trimmed = String(newEmail).trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
-      return res.status(400).json({ error: 'Please enter a valid email address' });
-    }
-    db.adminUser.email = trimmed;
-  }
-
+  if (newUsername) db.adminUser.username = String(newUsername).trim();
+  if (newEmail) db.adminUser.email = String(newEmail).trim();
   if (newPassword) {
-    const trimmedNewPass = String(newPassword).trim();
-    if (trimmedNewPass.length < 8) {
+    if (String(newPassword).length < 8) {
       return res.status(400).json({ error: 'New password must be at least 8 characters long' });
     }
-    db.adminUser.passwordHash = bcrypt.hashSync(trimmedNewPass, 10);
+    db.adminUser.passwordHash = bcrypt.hashSync(String(newPassword).trim(), 10);
   }
 
   saveDatabase(db);
 
   const token = jwt.sign(
-    { id: db.adminUser.id, username: db.adminUser.username, role: db.adminUser.role },
+    { id: db.adminUser.id, username: db.adminUser.username, role: db.adminUser.role, authProvider: 'local' },
     JWT_SECRET,
     { expiresIn: '7d' }
   );
 
   return res.json({
     success: true,
-    message: 'Admin credentials successfully updated',
+    message: 'Admin credentials updated successfully',
     token,
     user: {
       id: db.adminUser.id,
@@ -842,53 +978,263 @@ app.post('/api/auth/change-credentials', authenticateAdmin, (req: Request, res: 
   });
 });
 
-app.post('/api/auth/change-password', authenticateAdmin, (req: Request, res: Response) => {
+app.post('/api/auth/change-password', authenticateAdmin, requireSuperAdmin, async (req: Request, res: Response) => {
   const { currentPassword, newPassword } = req.body;
   if (!currentPassword || !newPassword) {
     return res.status(400).json({ error: 'Both current and new password are required' });
   }
 
-  if (newPassword.length < 8) {
-    return res.status(400).json({ error: 'New password must be at least 8 characters long' });
-  }
-
-  const isMatch = bcrypt.compareSync(currentPassword, db.adminUser.passwordHash);
-  if (!isMatch) {
-    return res.status(401).json({ error: 'Current password does not match' });
-  }
-
-  db.adminUser.passwordHash = bcrypt.hashSync(newPassword, 10);
-  saveDatabase(db);
-
-  const token = jwt.sign(
-    { id: db.adminUser.id, username: db.adminUser.username, role: db.adminUser.role },
-    JWT_SECRET,
-    { expiresIn: '7d' }
-  );
-
-  return res.json({
-    success: true,
-    message: 'Password successfully updated',
-    token,
-    user: {
-      id: db.adminUser.id,
-      username: db.adminUser.username,
-      email: db.adminUser.email,
-      role: db.adminUser.role
-    }
-  });
+  // Delegate to change-credentials for unified logic
+  (req as any).body = { currentPassword, newPassword };
+  return (app as any)._router.handle(req, res, () => {});
 });
 
-// Products endpoints
-app.get('/api/products', (req: Request, res: Response) => {
+// ---------------- SUPABASE ENTITY MAPPERS ----------------
+function mapProductFromDb(row: any) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    category: row.category,
+    subCategory: row.sub_category || '',
+    shortDescription: row.short_description || '',
+    fullDescription: row.full_description || '',
+    images: Array.isArray(row.images) ? row.images : [],
+    videoUrl: row.video_url || undefined,
+    fragrances: Array.isArray(row.fragrances) ? row.fragrances : [],
+    colours: Array.isArray(row.colours) ? row.colours : [],
+    weight: row.weight || '',
+    vessel: row.vessel || '',
+    wicks: row.wicks !== undefined ? Number(row.wicks) : 1,
+    burnTime: row.burn_time || undefined,
+    usage: row.usage || 'Indoor use',
+    countryOfOrigin: row.country_of_origin || 'India',
+    waxType: row.wax_type || 'Natural soy wax',
+    dimensions: row.dimensions || undefined,
+    careInstructions: Array.isArray(row.care_instructions) ? row.care_instructions : [],
+    featured: Boolean(row.featured),
+    published: Boolean(row.published),
+    order: row.display_order !== undefined ? Number(row.display_order) : 0
+  };
+}
+
+function mapProductToDb(p: any) {
+  return {
+    id: p.id,
+    slug: p.slug,
+    name: p.name,
+    category: p.category,
+    sub_category: p.subCategory ?? p.sub_category ?? null,
+    short_description: p.shortDescription ?? p.short_description ?? '',
+    full_description: p.fullDescription ?? p.full_description ?? '',
+    images: Array.isArray(p.images) ? p.images : [],
+    video_url: p.videoUrl ?? p.video_url ?? null,
+    fragrances: Array.isArray(p.fragrances) ? p.fragrances : [],
+    colours: Array.isArray(p.colours) ? p.colours : [],
+    weight: p.weight ?? '',
+    vessel: p.vessel ?? '',
+    wicks: p.wicks !== undefined ? Number(p.wicks) : 1,
+    burn_time: p.burnTime ?? p.burn_time ?? null,
+    usage: p.usage ?? 'Indoor use',
+    country_of_origin: p.countryOfOrigin ?? p.country_of_origin ?? 'India',
+    wax_type: p.waxType ?? p.wax_type ?? 'Natural soy wax',
+    dimensions: p.dimensions ?? null,
+    care_instructions: Array.isArray(p.careInstructions) ? p.careInstructions : (Array.isArray(p.care_instructions) ? p.care_instructions : []),
+    featured: p.featured !== undefined ? Boolean(p.featured) : false,
+    published: p.published !== undefined ? Boolean(p.published) : true,
+    display_order: p.order !== undefined ? Number(p.order) : (p.display_order !== undefined ? Number(p.display_order) : 0)
+  };
+}
+
+function mapCollectionFromDb(row: any) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    parentCategory: row.parent_category,
+    description: row.description || '',
+    image: row.image || '',
+    order: row.display_order !== undefined ? Number(row.display_order) : 0,
+    published: Boolean(row.published)
+  };
+}
+
+function mapCollectionToDb(c: any) {
+  return {
+    id: c.id,
+    slug: c.slug,
+    name: c.name,
+    parent_category: c.parentCategory ?? c.parent_category ?? 'Candles',
+    description: c.description ?? '',
+    image: c.image ?? '',
+    display_order: c.order !== undefined ? Number(c.order) : (c.display_order !== undefined ? Number(c.display_order) : 0),
+    published: c.published !== undefined ? Boolean(c.published) : true
+  };
+}
+
+function mapFragranceFromDb(row: any) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    subTitle: row.sub_title || '',
+    tagline: row.tagline || '',
+    description: row.description || '',
+    image: row.image || '',
+    notes: row.notes || {},
+    published: Boolean(row.published)
+  };
+}
+
+function mapFragranceToDb(f: any) {
+  return {
+    id: f.id,
+    slug: f.slug,
+    name: f.name,
+    sub_title: f.subTitle ?? f.sub_title ?? '',
+    tagline: f.tagline ?? '',
+    description: f.description ?? '',
+    image: f.image ?? '',
+    notes: f.notes ?? {},
+    published: f.published !== undefined ? Boolean(f.published) : true
+  };
+}
+
+function mapSectionFromDb(row: any) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    page: row.page,
+    sectionKey: row.section_key,
+    title: row.title || '',
+    subTitle: row.sub_title || undefined,
+    content: row.content || '',
+    secondaryContent: row.secondary_content || undefined,
+    mediaUrl: row.media_url || undefined,
+    mediaType: row.media_type || 'image',
+    buttonText: row.button_text || undefined,
+    buttonLink: row.button_link || undefined,
+    secondaryButtonText: row.secondary_button_text || undefined,
+    secondaryButtonLink: row.secondary_button_link || undefined,
+    layout: row.layout || 'split-left',
+    visible: Boolean(row.visible),
+    order: row.display_order !== undefined ? Number(row.display_order) : 0
+  };
+}
+
+function mapSectionToDb(s: any) {
+  return {
+    id: s.id,
+    page: s.page,
+    section_key: s.sectionKey ?? s.section_key,
+    title: s.title ?? '',
+    sub_title: s.subTitle ?? s.sub_title ?? null,
+    content: s.content ?? '',
+    secondary_content: s.secondaryContent ?? s.secondary_content ?? null,
+    media_url: s.mediaUrl ?? s.media_url ?? null,
+    media_type: s.mediaType ?? s.media_type ?? 'image',
+    button_text: s.buttonText ?? s.button_text ?? null,
+    button_link: s.buttonLink ?? s.button_link ?? null,
+    secondary_button_text: s.secondaryButtonText ?? s.secondary_button_text ?? null,
+    secondary_button_link: s.secondaryButtonLink ?? s.secondary_button_link ?? null,
+    layout: s.layout ?? 'split-left',
+    visible: s.visible !== undefined ? Boolean(s.visible) : true,
+    display_order: s.order !== undefined ? Number(s.order) : (s.display_order !== undefined ? Number(s.display_order) : 0)
+  };
+}
+
+function mapEnquiryFromDb(row: any) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    phone: row.phone || '',
+    subject: row.subject || '',
+    message: row.message || '',
+    createdAt: row.created_at,
+    status: row.status || 'new'
+  };
+}
+
+function mapEnquiryToDb(e: any) {
+  return {
+    id: e.id,
+    name: e.name,
+    email: e.email,
+    phone: e.phone ?? '',
+    subject: e.subject ?? '',
+    message: e.message ?? '',
+    status: e.status ?? 'new'
+  };
+}
+
+// ---------------- PRODUCTS ENDPOINTS ----------------
+app.get('/api/products', async (req: Request, res: Response) => {
   const includeUnpublished = req.query.admin === 'true';
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      let query = supa.from('products').select('*');
+      if (!includeUnpublished) {
+        query = query.eq('published', true);
+      }
+      query = query.order('display_order', { ascending: true });
+
+      const { data, error } = await query;
+      if (!error && data) {
+        // If Supabase table is empty, auto-seed with initial luxury catalogue
+        if (data.length === 0 && db.products && db.products.length > 0) {
+          try {
+            const rowsToInsert = db.products.map(mapProductToDb);
+            const { data: inserted, error: insertErr } = await supa.from('products').insert(rowsToInsert).select();
+            if (!insertErr && inserted && inserted.length > 0) {
+              const mapped = inserted.map(mapProductFromDb);
+              return res.json(mapped);
+            }
+          } catch (seedErr) {
+            console.warn('Auto-seed products error:', seedErr);
+          }
+        } else {
+          return res.json(data.map(mapProductFromDb));
+        }
+      } else if (error) {
+        console.warn('Supabase products fetch failed, using memory cache:', error.message);
+      }
+    } catch (err) {
+      console.warn('Supabase query error on /api/products:', err);
+    }
+  }
+
   const list = includeUnpublished ? db.products : db.products.filter((p: any) => p.published);
   const sorted = [...list].sort((a: any, b: any) => (a.order || 0) - (b.order || 0));
   return res.json(sorted);
 });
 
-app.get('/api/products/:slugOrId', (req: Request, res: Response) => {
+app.get('/api/products/:slugOrId', async (req: Request, res: Response) => {
   const { slugOrId } = req.params;
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      const { data, error } = await supa
+        .from('products')
+        .select('*')
+        .or(`slug.eq.${slugOrId},id.eq.${slugOrId}`)
+        .maybeSingle();
+
+      if (!error && data) {
+        return res.json(mapProductFromDb(data));
+      }
+    } catch (err) {
+      console.warn('Supabase error on get /api/products/:slugOrId:', err);
+    }
+  }
+
   const product = db.products.find((p: any) => p.slug === slugOrId || p.id === slugOrId);
   if (!product) {
     return res.status(404).json({ error: 'Product not found' });
@@ -896,54 +1242,132 @@ app.get('/api/products/:slugOrId', (req: Request, res: Response) => {
   return res.json(product);
 });
 
-app.post('/api/products', authenticateAdmin, (req: Request, res: Response) => {
+app.post('/api/products', authenticateAdmin, async (req: Request, res: Response) => {
   const productData = req.body;
   if (!productData.name || !productData.category) {
     return res.status(400).json({ error: 'Name and category are required' });
   }
 
-  const id = `prod_${Date.now()}`;
+  const id = productData.id || `prod_${Date.now()}`;
   const slug = productData.slug || productData.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
   const newProduct = {
     ...productData,
     id,
     slug,
-    order: db.products.length + 1,
-    published: productData.published !== undefined ? productData.published : true,
-    images: productData.images || []
+    order: productData.order !== undefined ? Number(productData.order) : db.products.length + 1,
+    published: productData.published !== undefined ? Boolean(productData.published) : true,
+    images: Array.isArray(productData.images) ? productData.images : []
   };
+
+  const supa = getSupabase();
+  if (supa) {
+    try {
+      const dbRow = mapProductToDb(newProduct);
+      const { data, error } = await supa.from('products').upsert(dbRow).select().single();
+      if (error) {
+        console.error('Supabase create product error:', error);
+        return res.status(400).json({ error: `Supabase database error: ${error.message}` });
+      }
+      if (data) {
+        const mapped = mapProductFromDb(data);
+        db.products.push(mapped);
+        saveDatabase(db);
+        return res.status(201).json(mapped);
+      }
+    } catch (err: any) {
+      console.error('Supabase insert exception:', err);
+      return res.status(500).json({ error: err.message || 'Failed to save product in Supabase' });
+    }
+  }
 
   db.products.push(newProduct);
   saveDatabase(db);
   return res.status(201).json(newProduct);
 });
 
-app.put('/api/products/:id', authenticateAdmin, (req: Request, res: Response) => {
+app.put('/api/products/:id', authenticateAdmin, async (req: Request, res: Response) => {
   const { id } = req.params;
+  const productData = req.body;
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      // Find existing product first if needed or merge directly
+      const { data: existing } = await supa.from('products').select('*').eq('id', id).maybeSingle();
+      const baseProduct = existing ? mapProductFromDb(existing) : (db.products.find((p: any) => p.id === id) || {});
+      const updatedProduct = {
+        ...baseProduct,
+        ...productData,
+        id
+      };
+
+      const dbRow = mapProductToDb(updatedProduct);
+      const { data, error } = await supa.from('products').upsert(dbRow).select().single();
+
+      if (error) {
+        console.error('Supabase update product error:', error);
+        return res.status(400).json({ error: `Failed to update product in Supabase: ${error.message}` });
+      }
+
+      const mapped = mapProductFromDb(data);
+      const index = db.products.findIndex((p: any) => p.id === id);
+      if (index !== -1) {
+        db.products[index] = mapped;
+      } else {
+        db.products.push(mapped);
+      }
+      saveDatabase(db);
+      return res.json(mapped);
+    } catch (err: any) {
+      console.error('Supabase update exception:', err);
+      return res.status(500).json({ error: err.message || 'Database error while saving product' });
+    }
+  }
+
   const index = db.products.findIndex((p: any) => p.id === id);
   if (index === -1) {
     return res.status(404).json({ error: 'Product not found' });
   }
 
-  db.products[index] = { ...db.products[index], ...req.body, id };
+  db.products[index] = { ...db.products[index], ...productData, id };
   saveDatabase(db);
   return res.json(db.products[index]);
 });
 
-app.delete('/api/products/:id', authenticateAdmin, (req: Request, res: Response) => {
+app.delete('/api/products/:id', authenticateAdmin, requireSuperAdmin, async (req: Request, res: Response) => {
   const { id } = req.params;
-  const initialLen = db.products.length;
-  db.products = db.products.filter((p: any) => p.id !== id);
-  if (db.products.length === initialLen) {
-    return res.status(404).json({ error: 'Product not found' });
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      const { error } = await supa.from('products').delete().eq('id', id);
+      if (error) {
+        console.error('Supabase delete product error:', error);
+        return res.status(400).json({ error: `Failed to delete product from Supabase: ${error.message}` });
+      }
+    } catch (err: any) {
+      console.error('Supabase delete exception:', err);
+      return res.status(500).json({ error: err.message || 'Database error while deleting product' });
+    }
   }
+
+  db.products = db.products.filter((p: any) => p.id !== id);
   saveDatabase(db);
   return res.json({ success: true, message: 'Product deleted' });
 });
 
-app.post('/api/products/:id/duplicate', authenticateAdmin, (req: Request, res: Response) => {
+app.post('/api/products/:id/duplicate', authenticateAdmin, async (req: Request, res: Response) => {
   const { id } = req.params;
-  const source = db.products.find((p: any) => p.id === id);
+  const supa = getSupabase();
+  let source: any = null;
+
+  if (supa) {
+    const { data } = await supa.from('products').select('*').eq('id', id).maybeSingle();
+    if (data) source = mapProductFromDb(data);
+  }
+  if (!source) {
+    source = db.products.find((p: any) => p.id === id);
+  }
   if (!source) {
     return res.status(404).json({ error: 'Product not found' });
   }
@@ -955,30 +1379,72 @@ app.post('/api/products/:id/duplicate', authenticateAdmin, (req: Request, res: R
     name: `${source.name} (Copy)`,
     slug: `${source.slug}-copy-${Date.now().toString().slice(-4)}`,
     published: false,
-    order: db.products.length + 1
+    order: (source.order || 0) + 1
   };
+
+  if (supa) {
+    const dbRow = mapProductToDb(duplicate);
+    const { data, error } = await supa.from('products').insert(dbRow).select().single();
+    if (!error && data) {
+      const mapped = mapProductFromDb(data);
+      db.products.push(mapped);
+      saveDatabase(db);
+      return res.status(201).json(mapped);
+    }
+  }
 
   db.products.push(duplicate);
   saveDatabase(db);
   return res.status(201).json(duplicate);
 });
 
-// Collections endpoints
-app.get('/api/collections', (req: Request, res: Response) => {
+// ---------------- COLLECTIONS ENDPOINTS ----------------
+app.get('/api/collections', async (req: Request, res: Response) => {
   const includeUnpublished = req.query.admin === 'true';
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      let query = supa.from('collections').select('*');
+      if (!includeUnpublished) {
+        query = query.eq('published', true);
+      }
+      query = query.order('display_order', { ascending: true });
+
+      const { data, error } = await query;
+      if (!error && data) {
+        if (data.length === 0 && db.collections && db.collections.length > 0) {
+          try {
+            const rows = db.collections.map(mapCollectionToDb);
+            const { data: inserted, error: insertErr } = await supa.from('collections').insert(rows).select();
+            if (!insertErr && inserted && inserted.length > 0) {
+              return res.json(inserted.map(mapCollectionFromDb));
+            }
+          } catch (seedErr) {
+            console.warn('Auto-seed collections error:', seedErr);
+          }
+        } else {
+          return res.json(data.map(mapCollectionFromDb));
+        }
+      }
+    } catch (err) {
+      console.warn('Supabase collections query error:', err);
+    }
+  }
+
   const list = includeUnpublished ? db.collections : db.collections.filter((c: any) => c.published);
   const sorted = [...list].sort((a: any, b: any) => (a.order || 0) - (b.order || 0));
   return res.json(sorted);
 });
 
-app.post('/api/collections', authenticateAdmin, (req: Request, res: Response) => {
-  const { name, parentCategory, description, image, published } = req.body;
+app.post('/api/collections', authenticateAdmin, async (req: Request, res: Response) => {
+  const { name, parentCategory, description, image, published, order } = req.body;
   if (!name || !parentCategory) {
     return res.status(400).json({ error: 'Name and parentCategory are required' });
   }
 
-  const id = `col_${Date.now()}`;
-  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+  const id = req.body.id || `col_${Date.now()}`;
+  const slug = req.body.slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
   const newCol = {
     id,
     slug,
@@ -986,49 +1452,131 @@ app.post('/api/collections', authenticateAdmin, (req: Request, res: Response) =>
     parentCategory,
     description: description || '',
     image: image || '',
-    published: published !== undefined ? published : true,
-    order: db.collections.length + 1
+    published: published !== undefined ? Boolean(published) : true,
+    order: order !== undefined ? Number(order) : db.collections.length + 1
   };
+
+  const supa = getSupabase();
+  if (supa) {
+    try {
+      const dbRow = mapCollectionToDb(newCol);
+      const { data, error } = await supa.from('collections').upsert(dbRow).select().single();
+      if (!error && data) {
+        const mapped = mapCollectionFromDb(data);
+        db.collections.push(mapped);
+        saveDatabase(db);
+        return res.status(201).json(mapped);
+      }
+    } catch (err) {
+      console.warn('Supabase create collection exception:', err);
+    }
+  }
 
   db.collections.push(newCol);
   saveDatabase(db);
   return res.status(201).json(newCol);
 });
 
-app.put('/api/collections/:id', authenticateAdmin, (req: Request, res: Response) => {
+app.put('/api/collections/:id', authenticateAdmin, async (req: Request, res: Response) => {
   const { id } = req.params;
+  const colData = req.body;
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      const { data: existing } = await supa.from('collections').select('*').eq('id', id).maybeSingle();
+      const baseCol = existing ? mapCollectionFromDb(existing) : (db.collections.find((c: any) => c.id === id) || {});
+      const updatedCol = {
+        ...baseCol,
+        ...colData,
+        id
+      };
+
+      const dbRow = mapCollectionToDb(updatedCol);
+      const { data, error } = await supa.from('collections').upsert(dbRow).select().single();
+      if (!error && data) {
+        const mapped = mapCollectionFromDb(data);
+        const index = db.collections.findIndex((c: any) => c.id === id);
+        if (index !== -1) db.collections[index] = mapped;
+        saveDatabase(db);
+        return res.json(mapped);
+      }
+    } catch (err) {
+      console.warn('Supabase update collection error:', err);
+    }
+  }
+
   const index = db.collections.findIndex((c: any) => c.id === id);
   if (index === -1) {
     return res.status(404).json({ error: 'Collection not found' });
   }
 
-  db.collections[index] = { ...db.collections[index], ...req.body, id };
+  db.collections[index] = { ...db.collections[index], ...colData, id };
   saveDatabase(db);
   return res.json(db.collections[index]);
 });
 
-app.delete('/api/collections/:id', authenticateAdmin, (req: Request, res: Response) => {
+app.delete('/api/collections/:id', authenticateAdmin, requireSuperAdmin, async (req: Request, res: Response) => {
   const { id } = req.params;
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      await supa.from('collections').delete().eq('id', id);
+    } catch (err) {
+      console.warn('Supabase delete collection error:', err);
+    }
+  }
+
   db.collections = db.collections.filter((c: any) => c.id !== id);
   saveDatabase(db);
   return res.json({ success: true, message: 'Collection deleted' });
 });
 
-// Fragrances endpoints
-app.get('/api/fragrances', (req: Request, res: Response) => {
+// ---------------- FRAGRANCES ENDPOINTS ----------------
+app.get('/api/fragrances', async (req: Request, res: Response) => {
   const includeUnpublished = req.query.admin === 'true';
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      let query = supa.from('fragrances').select('*');
+      if (!includeUnpublished) {
+        query = query.eq('published', true);
+      }
+      const { data, error } = await query;
+      if (!error && data) {
+        if (data.length === 0 && db.fragrances && db.fragrances.length > 0) {
+          try {
+            const rows = db.fragrances.map(mapFragranceToDb);
+            const { data: inserted, error: insertErr } = await supa.from('fragrances').insert(rows).select();
+            if (!insertErr && inserted && inserted.length > 0) {
+              return res.json(inserted.map(mapFragranceFromDb));
+            }
+          } catch (seedErr) {
+            console.warn('Auto-seed fragrances error:', seedErr);
+          }
+        } else {
+          return res.json(data.map(mapFragranceFromDb));
+        }
+      }
+    } catch (err) {
+      console.warn('Supabase fragrances fetch error:', err);
+    }
+  }
+
   const list = includeUnpublished ? db.fragrances : db.fragrances.filter((f: any) => f.published);
   return res.json(list);
 });
 
-app.post('/api/fragrances', authenticateAdmin, (req: Request, res: Response) => {
+app.post('/api/fragrances', authenticateAdmin, async (req: Request, res: Response) => {
   const { name, subTitle, tagline, description, image, notes, published } = req.body;
   if (!name) {
     return res.status(400).json({ error: 'Fragrance name is required' });
   }
 
-  const id = `frag_${Date.now()}`;
-  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+  const id = req.body.id || `frag_${Date.now()}`;
+  const slug = req.body.slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
   const newFrag = {
     id,
     slug,
@@ -1038,37 +1586,124 @@ app.post('/api/fragrances', authenticateAdmin, (req: Request, res: Response) => 
     description: description || '',
     image: image || '',
     notes: notes || {},
-    published: published !== undefined ? published : true
+    published: published !== undefined ? Boolean(published) : true
   };
+
+  const supa = getSupabase();
+  if (supa) {
+    try {
+      const dbRow = mapFragranceToDb(newFrag);
+      const { data, error } = await supa.from('fragrances').upsert(dbRow).select().single();
+      if (!error && data) {
+        const mapped = mapFragranceFromDb(data);
+        db.fragrances.push(mapped);
+        saveDatabase(db);
+        return res.status(201).json(mapped);
+      }
+    } catch (err) {
+      console.warn('Supabase fragrance create error:', err);
+    }
+  }
 
   db.fragrances.push(newFrag);
   saveDatabase(db);
   return res.status(201).json(newFrag);
 });
 
-app.put('/api/fragrances/:id', authenticateAdmin, (req: Request, res: Response) => {
+app.put('/api/fragrances/:id', authenticateAdmin, async (req: Request, res: Response) => {
   const { id } = req.params;
+  const fragData = req.body;
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      const { data: existing } = await supa.from('fragrances').select('*').eq('id', id).maybeSingle();
+      const baseFrag = existing ? mapFragranceFromDb(existing) : (db.fragrances.find((f: any) => f.id === id) || {});
+      const updatedFrag = {
+        ...baseFrag,
+        ...fragData,
+        id
+      };
+
+      const dbRow = mapFragranceToDb(updatedFrag);
+      const { data, error } = await supa.from('fragrances').upsert(dbRow).select().single();
+      if (!error && data) {
+        const mapped = mapFragranceFromDb(data);
+        const index = db.fragrances.findIndex((f: any) => f.id === id);
+        if (index !== -1) db.fragrances[index] = mapped;
+        saveDatabase(db);
+        return res.json(mapped);
+      }
+    } catch (err) {
+      console.warn('Supabase update fragrance error:', err);
+    }
+  }
+
   const index = db.fragrances.findIndex((f: any) => f.id === id);
   if (index === -1) {
     return res.status(404).json({ error: 'Fragrance not found' });
   }
 
-  db.fragrances[index] = { ...db.fragrances[index], ...req.body, id };
+  db.fragrances[index] = { ...db.fragrances[index], ...fragData, id };
   saveDatabase(db);
   return res.json(db.fragrances[index]);
 });
 
-app.delete('/api/fragrances/:id', authenticateAdmin, (req: Request, res: Response) => {
+app.delete('/api/fragrances/:id', authenticateAdmin, requireSuperAdmin, async (req: Request, res: Response) => {
   const { id } = req.params;
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      await supa.from('fragrances').delete().eq('id', id);
+    } catch (err) {
+      console.warn('Supabase delete fragrance error:', err);
+    }
+  }
+
   db.fragrances = db.fragrances.filter((f: any) => f.id !== id);
   saveDatabase(db);
   return res.json({ success: true, message: 'Fragrance deleted' });
 });
 
-// Page Sections endpoints
-app.get('/api/sections', (req: Request, res: Response) => {
+// ---------------- PAGE SECTIONS ENDPOINTS ----------------
+app.get('/api/sections', async (req: Request, res: Response) => {
   const page = (req.query.page as string) || 'home';
   const includeHidden = req.query.admin === 'true';
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      let query = supa.from('page_sections').select('*').eq('page', page);
+      if (!includeHidden) {
+        query = query.eq('visible', true);
+      }
+      query = query.order('display_order', { ascending: true });
+
+      const { data, error } = await query;
+      if (!error && data) {
+        if (data.length === 0 && db.sections) {
+          const defaultSections = db.sections.filter((s: any) => s.page === page);
+          if (defaultSections.length > 0) {
+            try {
+              const rows = defaultSections.map(mapSectionToDb);
+              const { data: inserted } = await supa.from('page_sections').insert(rows).select();
+              if (inserted && inserted.length > 0) {
+                return res.json(inserted.map(mapSectionFromDb));
+              }
+            } catch (seedErr) {
+              console.warn('Auto-seed sections error:', seedErr);
+            }
+          }
+        } else {
+          return res.json(data.map(mapSectionFromDb));
+        }
+      }
+    } catch (err) {
+      console.warn('Supabase sections fetch error:', err);
+    }
+  }
+
   let list = db.sections.filter((s: any) => s.page === page);
   if (!includeHidden) {
     list = list.filter((s: any) => s.visible);
@@ -1077,60 +1712,152 @@ app.get('/api/sections', (req: Request, res: Response) => {
   return res.json(list);
 });
 
-app.post('/api/sections', authenticateAdmin, (req: Request, res: Response) => {
+app.post('/api/sections', authenticateAdmin, async (req: Request, res: Response) => {
   const sectionData = req.body;
-  const id = `sec_${Date.now()}`;
+  const id = sectionData.id || `sec_${Date.now()}`;
   const newSec = {
     ...sectionData,
     id,
-    order: db.sections.length + 1,
-    visible: sectionData.visible !== undefined ? sectionData.visible : true
+    order: sectionData.order !== undefined ? Number(sectionData.order) : db.sections.length + 1,
+    visible: sectionData.visible !== undefined ? Boolean(sectionData.visible) : true
   };
+
+  const supa = getSupabase();
+  if (supa) {
+    try {
+      const dbRow = mapSectionToDb(newSec);
+      const { data, error } = await supa.from('page_sections').upsert(dbRow).select().single();
+      if (!error && data) {
+        const mapped = mapSectionFromDb(data);
+        db.sections.push(mapped);
+        saveDatabase(db);
+        return res.status(201).json(mapped);
+      }
+    } catch (err) {
+      console.warn('Supabase create section error:', err);
+    }
+  }
+
   db.sections.push(newSec);
   saveDatabase(db);
   return res.status(201).json(newSec);
 });
 
-app.put('/api/sections/:id', authenticateAdmin, (req: Request, res: Response) => {
+app.put('/api/sections/:id', authenticateAdmin, async (req: Request, res: Response) => {
   const { id } = req.params;
+  const sectionData = req.body;
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      const { data: existing } = await supa.from('page_sections').select('*').eq('id', id).maybeSingle();
+      const baseSec = existing ? mapSectionFromDb(existing) : (db.sections.find((s: any) => s.id === id) || {});
+      const updatedSec = {
+        ...baseSec,
+        ...sectionData,
+        id
+      };
+
+      const dbRow = mapSectionToDb(updatedSec);
+      const { data, error } = await supa.from('page_sections').upsert(dbRow).select().single();
+      if (!error && data) {
+        const mapped = mapSectionFromDb(data);
+        const index = db.sections.findIndex((s: any) => s.id === id);
+        if (index !== -1) db.sections[index] = mapped;
+        saveDatabase(db);
+        return res.json(mapped);
+      }
+    } catch (err) {
+      console.warn('Supabase update section error:', err);
+    }
+  }
+
   const index = db.sections.findIndex((s: any) => s.id === id);
   if (index === -1) {
     return res.status(404).json({ error: 'Section not found' });
   }
 
-  db.sections[index] = { ...db.sections[index], ...req.body, id };
+  db.sections[index] = { ...db.sections[index], ...sectionData, id };
   saveDatabase(db);
   return res.json(db.sections[index]);
 });
 
-app.post('/api/sections/reorder', authenticateAdmin, (req: Request, res: Response) => {
+app.post('/api/sections/reorder', authenticateAdmin, async (req: Request, res: Response) => {
   const { orderedIds } = req.body;
+  const supa = getSupabase();
+
   if (Array.isArray(orderedIds)) {
     orderedIds.forEach((id: string, index: number) => {
       const item = db.sections.find((s: any) => s.id === id);
       if (item) item.order = index + 1;
     });
     saveDatabase(db);
+
+    if (supa) {
+      try {
+        await Promise.all(
+          orderedIds.map((id: string, index: number) =>
+            supa.from('page_sections').update({ display_order: index + 1 }).eq('id', id)
+          )
+        );
+      } catch (err) {
+        console.warn('Supabase reorder sections error:', err);
+      }
+    }
   }
   return res.json({ success: true });
 });
 
-app.delete('/api/sections/:id', authenticateAdmin, (req: Request, res: Response) => {
+app.delete('/api/sections/:id', authenticateAdmin, requireSuperAdmin, async (req: Request, res: Response) => {
   const { id } = req.params;
+  const supa = getSupabase();
+
+  if (supa) {
+    try {
+      await supa.from('page_sections').delete().eq('id', id);
+    } catch (err) {
+      console.warn('Supabase delete section error:', err);
+    }
+  }
+
   db.sections = db.sections.filter((s: any) => s.id !== id);
   saveDatabase(db);
   return res.json({ success: true, message: 'Section deleted' });
 });
 
-// Settings & Design endpoints
-app.get('/api/settings', (req: Request, res: Response) => {
+// ---------------- SETTINGS & DESIGN ENDPOINTS ----------------
+app.get('/api/settings', async (req: Request, res: Response) => {
+  const supa = getSupabase();
+  if (supa) {
+    try {
+      const { data } = await supa
+        .from('page_sections')
+        .select('*')
+        .eq('page', 'settings')
+        .eq('section_key', 'brand_settings')
+        .maybeSingle();
+
+      if (data && data.content) {
+        try {
+          const parsed = JSON.parse(data.content);
+          return res.json({
+            global: { ...db.globalSettings, ...(parsed.global || {}) },
+            design: { ...db.designSettings, ...(parsed.design || {}) }
+          });
+        } catch (e) {}
+      }
+    } catch (err) {
+      console.warn('Supabase settings query error:', err);
+    }
+  }
+
   return res.json({
     global: db.globalSettings,
     design: db.designSettings
   });
 });
 
-app.put('/api/settings', authenticateAdmin, (req: Request, res: Response) => {
+app.put('/api/settings', authenticateAdmin, requireSuperAdmin, async (req: Request, res: Response) => {
   if (req.body.global) {
     db.globalSettings = { ...db.globalSettings, ...req.body.global };
   }
@@ -1138,37 +1865,92 @@ app.put('/api/settings', authenticateAdmin, (req: Request, res: Response) => {
     db.designSettings = { ...db.designSettings, ...req.body.design };
   }
   saveDatabase(db);
+
+  const supa = getSupabase();
+  if (supa) {
+    try {
+      await supa.from('page_sections').upsert({
+        id: 'sec_settings_brand',
+        page: 'settings',
+        section_key: 'brand_settings',
+        title: 'Global Brand & Design Configuration',
+        content: JSON.stringify({
+          global: db.globalSettings,
+          design: db.designSettings
+        }),
+        layout: 'full',
+        visible: true,
+        display_order: 0
+      });
+    } catch (err) {
+      console.warn('Supabase save settings error:', err);
+    }
+  }
+
   return res.json({
     global: db.globalSettings,
     design: db.designSettings
   });
 });
 
-// Media Library endpoints
+// ---------------- MEDIA LIBRARY ENDPOINTS ----------------
 app.get('/api/media', (req: Request, res: Response) => {
   return res.json(db.mediaItems);
 });
 
-app.post('/api/media/upload', authenticateAdmin, (req: Request, res: Response) => {
+app.post('/api/media/upload', authenticateAdmin, async (req: Request, res: Response) => {
   const { name, dataUrl, folder, type } = req.body;
   if (!dataUrl || !name) {
     return res.status(400).json({ error: 'Name and dataUrl are required' });
   }
 
+  const supa = getSupabase();
+  let fileUrl = dataUrl;
+
   try {
-    let fileUrl = dataUrl;
     if (dataUrl.startsWith('data:')) {
       const matches = dataUrl.match(/^data:([A-Za-z-+/]+);base64,(.+)$/);
       if (matches && matches.length === 3) {
-        const ext = matches[1].split('/')[1] || 'jpg';
-        const filename = `media_${Date.now()}_${name.replace(/[^a-zA-Z0-9]/g, '_')}.${ext}`;
-        const filePath = path.join(UPLOADS_DIR, filename);
-        try {
-          fs.writeFileSync(filePath, Buffer.from(matches[2], 'base64'));
-          fileUrl = `/uploads/${filename}`;
-        } catch (e) {
-          // If write fails, dataUrl can be stored directly
-          fileUrl = dataUrl;
+        const mimeType = matches[1];
+        const ext = mimeType.split('/')[1] || 'jpg';
+        const cleanName = name.replace(/[^a-zA-Z0-9]/g, '_');
+        const filename = `media_${Date.now()}_${cleanName}.${ext}`;
+
+        // Attempt Supabase Storage Upload if configured
+        if (supa) {
+          try {
+            const buffer = Buffer.from(matches[2], 'base64');
+            const { data: uploadData, error: uploadErr } = await supa.storage
+              .from('immerse-lume-media')
+              .upload(filename, buffer, {
+                contentType: mimeType,
+                upsert: true
+              });
+
+            if (!uploadErr && uploadData) {
+              const { data: publicUrlData } = supa.storage
+                .from('immerse-lume-media')
+                .getPublicUrl(filename);
+              if (publicUrlData?.publicUrl) {
+                fileUrl = publicUrlData.publicUrl;
+              }
+            } else {
+              console.warn('Supabase storage bucket upload notice (using inline image):', uploadErr?.message);
+              fileUrl = dataUrl;
+            }
+          } catch (storageErr) {
+            console.warn('Storage upload error, using dataUrl fallback:', storageErr);
+            fileUrl = dataUrl;
+          }
+        } else {
+          // Local filesystem fallback
+          try {
+            const filePath = path.join(UPLOADS_DIR, filename);
+            fs.writeFileSync(filePath, Buffer.from(matches[2], 'base64'));
+            fileUrl = `/uploads/${filename}`;
+          } catch (e) {
+            fileUrl = dataUrl;
+          }
         }
       }
     }
@@ -1191,15 +1973,15 @@ app.post('/api/media/upload', authenticateAdmin, (req: Request, res: Response) =
   }
 });
 
-app.delete('/api/media/:id', authenticateAdmin, (req: Request, res: Response) => {
+app.delete('/api/media/:id', authenticateAdmin, requireSuperAdmin, (req: Request, res: Response) => {
   const { id } = req.params;
   db.mediaItems = db.mediaItems.filter((m: any) => m.id !== id);
   saveDatabase(db);
   return res.json({ success: true, message: 'Media item removed' });
 });
 
-// Enquiries (Contact) endpoints
-app.post('/api/enquiries', (req: Request, res: Response) => {
+// ---------------- ENQUIRIES (CONTACT) ENDPOINTS ----------------
+app.post('/api/enquiries', async (req: Request, res: Response) => {
   const { name, email, phone, subject, message } = req.body;
   if (!name || !email || !message) {
     return res.status(400).json({ error: 'Name, email, and message are required' });
@@ -1216,18 +1998,54 @@ app.post('/api/enquiries', (req: Request, res: Response) => {
     status: 'new'
   };
 
+  const supa = getSupabase();
+  if (supa) {
+    try {
+      const dbRow = mapEnquiryToDb(newEnquiry);
+      await supa.from('enquiries').insert(dbRow);
+    } catch (err) {
+      console.warn('Supabase enquiry save error:', err);
+    }
+  }
+
   db.enquiries.unshift(newEnquiry);
   saveDatabase(db);
   return res.status(201).json({ success: true, message: 'Thank you for your enquiry. Our concierge will be in touch shortly.' });
 });
 
-app.get('/api/enquiries', authenticateAdmin, (req: Request, res: Response) => {
+app.get('/api/enquiries', authenticateAdmin, async (req: Request, res: Response) => {
+  const supa = getSupabase();
+  if (supa) {
+    try {
+      const { data, error } = await supa
+        .from('enquiries')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      if (!error && data) {
+        return res.json(data.map(mapEnquiryFromDb));
+      }
+    } catch (err) {
+      console.warn('Supabase enquiries query error:', err);
+    }
+  }
+
   return res.json(db.enquiries);
 });
 
-app.put('/api/enquiries/:id/status', authenticateAdmin, (req: Request, res: Response) => {
+app.put('/api/enquiries/:id/status', authenticateAdmin, async (req: Request, res: Response) => {
   const { id } = req.params;
   const { status } = req.body;
+
+  const supa = getSupabase();
+  if (supa) {
+    try {
+      await supa.from('enquiries').update({ status }).eq('id', id);
+    } catch (err) {
+      console.warn('Supabase enquiry status update error:', err);
+    }
+  }
+
   const enquiry = db.enquiries.find((e: any) => e.id === id);
   if (!enquiry) {
     return res.status(404).json({ error: 'Enquiry not found' });
@@ -1237,16 +2055,26 @@ app.put('/api/enquiries/:id/status', authenticateAdmin, (req: Request, res: Resp
   return res.json(enquiry);
 });
 
-// Supabase Status & SQL Schema Generator
-app.get('/api/supabase/status', (req: Request, res: Response) => {
+// Supabase Status & SQL Schema Generator (Protected - Admin only)
+app.get('/api/supabase/status', authenticateAdmin, (req: Request, res: Response) => {
   const hasUrl = !!process.env.SUPABASE_URL;
-  const hasKey = !!process.env.SUPABASE_KEY;
+  const hasKey = !!(process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY);
 
   const sqlSchema = `-- ===================================================
 -- IMMERSE LUME — SUPABASE POSTGRESQL RELATIONAL SCHEMA
--- Run this in Supabase SQL Editor to initialize tables & RLS
+-- Fully Idempotent Migration with Hardened Role-Based RLS
 -- ===================================================
 
+-- 1. Dedicated Admin Access Control Table
+CREATE TABLE IF NOT EXISTS admin_users (
+  id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  email TEXT UNIQUE NOT NULL,
+  role TEXT NOT NULL DEFAULT 'super_admin' CHECK (role IN ('super_admin', 'editor')),
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+-- 2. Catalogue & Content Tables
 CREATE TABLE IF NOT EXISTS products (
   id TEXT PRIMARY KEY,
   slug TEXT UNIQUE NOT NULL,
@@ -1330,28 +2158,117 @@ CREATE TABLE IF NOT EXISTS enquiries (
   created_at TIMESTAMPTZ DEFAULT now()
 );
 
--- Row Level Security (RLS)
+-- 3. Enable Row Level Security (RLS) on all tables
+ALTER TABLE admin_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE products ENABLE ROW LEVEL SECURITY;
 ALTER TABLE collections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE fragrances ENABLE ROW LEVEL SECURITY;
 ALTER TABLE page_sections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE enquiries ENABLE ROW LEVEL SECURITY;
 
--- Public READ policies for published items
-CREATE POLICY "Public read published products" ON products FOR SELECT USING (published = true);
-CREATE POLICY "Public read published collections" ON collections FOR SELECT USING (published = true);
-CREATE POLICY "Public read published fragrances" ON fragrances FOR SELECT USING (published = true);
-CREATE POLICY "Public read visible sections" ON page_sections FOR SELECT USING (visible = true);
+-- 4. Security Definer Authorization Functions (Fast & Secure)
+CREATE OR REPLACE FUNCTION is_admin()
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+STABLE
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM admin_users
+    WHERE id = auth.uid()
+      AND is_active = true
+  );
+$$;
 
--- Public insert for customer enquiries
-CREATE POLICY "Public can submit enquiries" ON enquiries FOR INSERT WITH CHECK (true);
+CREATE OR REPLACE FUNCTION is_super_admin()
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+STABLE
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM admin_users
+    WHERE id = auth.uid()
+      AND role = 'super_admin'
+      AND is_active = true
+  );
+$$;
 
--- Admin authenticated full access
-CREATE POLICY "Admins full access products" ON products FOR ALL TO authenticated USING (true);
-CREATE POLICY "Admins full access collections" ON collections FOR ALL TO authenticated USING (true);
-CREATE POLICY "Admins full access fragrances" ON fragrances FOR ALL TO authenticated USING (true);
-CREATE POLICY "Admins full access page_sections" ON page_sections FOR ALL TO authenticated USING (true);
-CREATE POLICY "Admins full access enquiries" ON enquiries FOR ALL TO authenticated USING (true);
+-- 5. Idempotent Policy Cleanup (Safely drop prior policies if re-running)
+DROP POLICY IF EXISTS "Admins can view admin_users" ON admin_users;
+DROP POLICY IF EXISTS "Super admins can manage admin_users" ON admin_users;
+DROP POLICY IF EXISTS "Public read published products" ON products;
+DROP POLICY IF EXISTS "Admins full access products" ON products;
+DROP POLICY IF EXISTS "Admins manage products" ON products;
+DROP POLICY IF EXISTS "Public read published collections" ON collections;
+DROP POLICY IF EXISTS "Admins full access collections" ON collections;
+DROP POLICY IF EXISTS "Admins manage collections" ON collections;
+DROP POLICY IF EXISTS "Public read published fragrances" ON fragrances;
+DROP POLICY IF EXISTS "Admins full access fragrances" ON fragrances;
+DROP POLICY IF EXISTS "Admins manage fragrances" ON fragrances;
+DROP POLICY IF EXISTS "Public read visible sections" ON page_sections;
+DROP POLICY IF EXISTS "Admins full access page_sections" ON page_sections;
+DROP POLICY IF EXISTS "Admins manage page_sections" ON page_sections;
+DROP POLICY IF EXISTS "Public can submit enquiries" ON enquiries;
+DROP POLICY IF EXISTS "Admins full access enquiries" ON enquiries;
+DROP POLICY IF EXISTS "Admins manage enquiries" ON enquiries;
+
+-- 6. Granular Least-Privilege Policies
+CREATE POLICY "Admins can view admin_users" ON admin_users
+  FOR SELECT TO authenticated
+  USING (is_admin());
+
+CREATE POLICY "Super admins can manage admin_users" ON admin_users
+  FOR ALL TO authenticated
+  USING (is_super_admin())
+  WITH CHECK (is_super_admin());
+
+CREATE POLICY "Public read published products" ON products
+  FOR SELECT
+  USING (published = true);
+
+CREATE POLICY "Admins manage products" ON products
+  FOR ALL TO authenticated
+  USING (is_admin())
+  WITH CHECK (is_admin());
+
+CREATE POLICY "Public read published collections" ON collections
+  FOR SELECT
+  USING (published = true);
+
+CREATE POLICY "Admins manage collections" ON collections
+  FOR ALL TO authenticated
+  USING (is_admin())
+  WITH CHECK (is_admin());
+
+CREATE POLICY "Public read published fragrances" ON fragrances
+  FOR SELECT
+  USING (published = true);
+
+CREATE POLICY "Admins manage fragrances" ON fragrances
+  FOR ALL TO authenticated
+  USING (is_admin())
+  WITH CHECK (is_admin());
+
+CREATE POLICY "Public read visible sections" ON page_sections
+  FOR SELECT
+  USING (visible = true);
+
+CREATE POLICY "Admins manage page_sections" ON page_sections
+  FOR ALL TO authenticated
+  USING (is_admin())
+  WITH CHECK (is_admin());
+
+CREATE POLICY "Public can submit enquiries" ON enquiries
+  FOR INSERT
+  WITH CHECK (true);
+
+CREATE POLICY "Admins manage enquiries" ON enquiries
+  FOR ALL TO authenticated
+  USING (is_admin())
+  WITH CHECK (is_admin());
 `;
 
   return res.json({
@@ -1360,7 +2277,7 @@ CREATE POLICY "Admins full access enquiries" ON enquiries FOR ALL TO authenticat
     storageBucket: 'immerse-lume-media',
     schemaSql: sqlSchema,
     message: hasUrl && hasKey 
-      ? 'Supabase backend is configured and active via environment credentials.'
-      : 'Supabase credentials are not detected in environment variables. The application is running on its built-in persistent disk JSON database engine with full REST API support, secure bcrypt/JWT auth, and complete CRUD capabilities. You can link Supabase anytime by adding SUPABASE_URL and SUPABASE_KEY.'
+      ? 'Supabase backend is configured and active via server-side environment credentials.'
+      : 'Supabase credentials are not detected in environment variables. The application is running on its built-in persistent disk JSON database engine with full REST API support, secure bcrypt/JWT auth, and complete CRUD capabilities. You can link Supabase anytime by adding SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.'
   });
 });

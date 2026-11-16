@@ -103,7 +103,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
 
     const trimmedCurrentPass = currentPassword.trim();
     if (!trimmedCurrentPass) {
-      setSecurityError('Please enter your current password to authorize changes (default is ImmerseLume2026!).');
+      setSecurityError('Please enter your current password to authorize changes.');
       return;
     }
 

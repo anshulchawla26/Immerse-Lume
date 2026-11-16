@@ -57,59 +57,27 @@ function setStorage<T>(key: string, value: T): void {
 
 // ---------------- AUTH API ----------------
 export async function loginUser(username: string, password: string) {
-  try {
-    const res = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password })
-    });
-    if (res.ok) {
-      const data = await res.json();
-      setAuthToken(data.token);
-      localStorage.setItem(ADMIN_USER_KEY, JSON.stringify(data.user));
-      if (data.user?.username) {
-        localStorage.setItem(ADMIN_USERNAME_KEY, data.user.username);
-      }
-      if (data.user?.email) {
-        localStorage.setItem(ADMIN_EMAIL_KEY, data.user.email);
-      }
-      return data;
-    } else {
-      const errData = await res.json().catch(() => ({}));
-      if (res.status === 401) {
-        throw new Error(errData.error || 'Invalid username or password');
-      }
-    }
-  } catch (err: any) {
-    if (err.message && err.message.includes('Invalid username or password')) {
-      throw err;
-    }
-    console.warn('API login request failed, evaluating client fallback:', err);
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: username.trim(), password })
+  });
+
+  const data = await res.json().catch(() => ({}));
+
+  if (!res.ok) {
+    throw new Error(data.error || 'Invalid username or password');
   }
 
-  // Client-side fallback authentication for Vercel static/serverless resiliency
-  const customUsername = localStorage.getItem(ADMIN_USERNAME_KEY) || 'admin';
-  const customEmail = localStorage.getItem(ADMIN_EMAIL_KEY) || 'admin@immerselume.com';
-  const customPassword = localStorage.getItem(ADMIN_PASS_KEY) || 'ImmerseLume2026!';
-
-  const inputId = username.trim().toLowerCase();
-  const validUser = (inputId === customUsername.toLowerCase() || inputId === customEmail.toLowerCase());
-  const validPass = password === customPassword;
-
-  if (validUser && validPass) {
-    const fallbackToken = 'immerse_client_admin_token_' + Date.now();
-    const fallbackUser = {
-      id: 'admin_1',
-      username: customUsername,
-      email: customEmail,
-      role: 'super_admin'
-    };
-    setAuthToken(fallbackToken);
-    localStorage.setItem(ADMIN_USER_KEY, JSON.stringify(fallbackUser));
-    return { token: fallbackToken, user: fallbackUser };
+  setAuthToken(data.token);
+  localStorage.setItem(ADMIN_USER_KEY, JSON.stringify(data.user));
+  if (data.user?.username) {
+    localStorage.setItem(ADMIN_USERNAME_KEY, data.user.username);
   }
-
-  throw new Error('Invalid username or password');
+  if (data.user?.email) {
+    localStorage.setItem(ADMIN_EMAIL_KEY, data.user.email);
+  }
+  return data;
 }
 
 export async function fetchCurrentUser() {
@@ -126,9 +94,12 @@ export async function fetchCurrentUser() {
         localStorage.setItem(ADMIN_USER_KEY, JSON.stringify(data.user));
       }
       return data;
+    } else if (res.status === 401 || res.status === 403) {
+      removeAuthToken();
+      return null;
     }
   } catch (err) {
-    console.warn('fetchCurrentUser API unreachable, using cached session:', err);
+    console.warn('fetchCurrentUser API unreachable:', err);
   }
 
   const storedUser = localStorage.getItem(ADMIN_USER_KEY);
@@ -138,18 +109,7 @@ export async function fetchCurrentUser() {
     } catch (e) {}
   }
 
-  const customUsername = localStorage.getItem(ADMIN_USERNAME_KEY) || 'admin';
-  const customEmail = localStorage.getItem(ADMIN_EMAIL_KEY) || 'admin@immerselume.com';
-
-  // Return fallback admin if token exists
-  return {
-    user: {
-      id: 'admin_1',
-      username: customUsername,
-      email: customEmail,
-      role: 'super_admin'
-    }
-  };
+  return null;
 }
 
 export interface UpdateCredentialsPayload {
@@ -167,91 +127,33 @@ export async function updateAdminCredentials(payload: UpdateCredentialsPayload) 
     throw new Error('Current password is required to verify your identity');
   }
 
-  const validDefaultPasswords = ['ImmerseLume2026!', 'immerse2026', 'ImmerseLume2026'];
+  const res = await fetch('/api/auth/change-credentials', {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({
+      currentPassword: cleanCurrentPass,
+      newUsername: newUsername ? newUsername.trim() : undefined,
+      newEmail: newEmail ? newEmail.trim() : undefined,
+      newPassword: newPassword ? newPassword.trim() : undefined
+    })
+  });
 
-  try {
-    const res = await fetch('/api/auth/change-credentials', {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({
-        currentPassword: cleanCurrentPass,
-        newUsername: newUsername ? newUsername.trim() : undefined,
-        newEmail: newEmail ? newEmail.trim() : undefined,
-        newPassword: newPassword ? newPassword.trim() : undefined
-      })
-    });
+  const data = await res.json().catch(() => ({}));
 
-    const data = await res.json().catch(() => ({}));
-
-    if (!res.ok) {
-      // If error is about expired session, attempt client-side fallback
-      if (res.status === 401 && data.error && data.error.includes('session token')) {
-        console.warn('Session expired on server, falling back to client credential sync');
-      } else {
-        throw new Error(data.error || 'Failed to update admin credentials');
-      }
-    } else {
-      if (data.token) {
-        setAuthToken(data.token);
-      }
-      if (data.user) {
-        localStorage.setItem(ADMIN_USER_KEY, JSON.stringify(data.user));
-      }
-      if (newUsername) {
-        localStorage.setItem(ADMIN_USERNAME_KEY, newUsername.trim());
-      }
-      if (newEmail) {
-        localStorage.setItem(ADMIN_EMAIL_KEY, newEmail.trim());
-      }
-      if (newPassword) {
-        localStorage.setItem(ADMIN_PASS_KEY, newPassword.trim());
-      }
-
-      return data;
-    }
-  } catch (err: any) {
-    // If it's a specific validation error from server (e.g. password mismatch or length), rethrow
-    if (err.message && err.message.includes('Current password does not match')) {
-      throw err;
-    }
-    if (err.message && err.message.includes('characters long')) {
-      throw err;
-    }
-    console.warn('API updateAdminCredentials fell through to local sync:', err);
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to update admin credentials');
   }
 
-  // Client-side fallback handler for serverless / static resiliency
-  const currentStoredPass = localStorage.getItem(ADMIN_PASS_KEY) || 'ImmerseLume2026!';
-  const isPassValid =
-    cleanCurrentPass === currentStoredPass ||
-    validDefaultPasswords.includes(cleanCurrentPass);
-
-  if (!isPassValid) {
-    throw new Error(
-      'Current password does not match. If you have not changed it yet, your default password is ImmerseLume2026! or immerse2026.'
-    );
+  if (data.token) {
+    setAuthToken(data.token);
+  }
+  if (data.user) {
+    localStorage.setItem(ADMIN_USER_KEY, JSON.stringify(data.user));
+    if (data.user.username) localStorage.setItem(ADMIN_USERNAME_KEY, data.user.username);
+    if (data.user.email) localStorage.setItem(ADMIN_EMAIL_KEY, data.user.email);
   }
 
-  const currentStoredUser = localStorage.getItem(ADMIN_USERNAME_KEY) || 'admin';
-  const currentStoredEmail = localStorage.getItem(ADMIN_EMAIL_KEY) || 'admin@immerselume.com';
-
-  const updatedUser = {
-    id: 'admin_1',
-    username: newUsername ? newUsername.trim() : currentStoredUser,
-    email: newEmail ? newEmail.trim() : currentStoredEmail,
-    role: 'super_admin'
-  };
-
-  if (newUsername) localStorage.setItem(ADMIN_USERNAME_KEY, updatedUser.username);
-  if (newEmail) localStorage.setItem(ADMIN_EMAIL_KEY, updatedUser.email);
-  if (newPassword) localStorage.setItem(ADMIN_PASS_KEY, newPassword.trim());
-  localStorage.setItem(ADMIN_USER_KEY, JSON.stringify(updatedUser));
-
-  return {
-    success: true,
-    message: 'Admin credentials successfully updated',
-    user: updatedUser
-  };
+  return data;
 }
 
 export async function changeAdminPassword(currentPassword: string, newPassword: string) {
@@ -828,8 +730,11 @@ export async function updateEnquiryStatus(id: string, status: 'new' | 'reviewed'
 // Supabase Status
 export async function fetchSupabaseStatus() {
   try {
-    const res = await fetch('/api/supabase/status');
+    const res = await fetch('/api/supabase/status', {
+      headers: getAuthHeaders()
+    });
     if (res.ok) return await res.json();
   } catch (err) {}
   return { configured: false, status: 'Fallback Local Database Active' };
 }
+
