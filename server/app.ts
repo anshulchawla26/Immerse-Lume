@@ -1,4 +1,5 @@
 import express, { Request, Response, NextFunction } from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -9,7 +10,17 @@ import { createClient } from '@supabase/supabase-js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const JWT_SECRET = process.env.JWT_SECRET || 'immerse-lume-luxury-secret-key-2026';
+export const JWT_SECRET = process.env.JWT_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+
+export function isProductionEnv(): boolean {
+  return Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production');
+}
+
+export function isSupabaseConfigured(): boolean {
+  const url = process.env.SUPABASE_URL?.trim();
+  const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY)?.trim();
+  return Boolean(url && key);
+}
 
 // Supabase Server-Side Client Factory (Service Role Key is NEVER exposed to the frontend)
 export function getSupabase() {
@@ -20,6 +31,24 @@ export function getSupabase() {
 
   if (supabaseUrl && supabaseServiceKey) {
     return createClient(supabaseUrl, supabaseServiceKey, {
+      auth: {
+        autoRefreshToken: false,
+        persistSession: false
+      }
+    });
+  }
+  return null;
+}
+
+// Isolated ephemeral auth client for password verification (never mutates main service_role client)
+function createEphemeralAuthClient() {
+  const supabaseUrl = process.env.SUPABASE_URL ? process.env.SUPABASE_URL.trim() : undefined;
+  const supabaseKey = (process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY)
+    ? (process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY)!.trim()
+    : undefined;
+
+  if (supabaseUrl && supabaseKey) {
+    return createClient(supabaseUrl, supabaseKey, {
       auth: {
         autoRefreshToken: false,
         persistSession: false
@@ -57,15 +86,17 @@ try {
   console.warn('Could not create UPLOADS_DIR', e);
 }
 
-// Initial seed data
+// Initial seed data (NO hardcoded administrator credentials)
 export const initialData = {
-  adminUser: {
-    id: 'admin_1',
-    username: 'admin',
-    email: 'admin@immerselume.com',
-    passwordHash: bcrypt.hashSync('ImmerseLume2026!', 10),
-    role: 'super_admin'
-  },
+  adminUser: null as {
+    id: string;
+    username: string;
+    email: string;
+    passwordHash: string;
+    role: 'super_admin' | 'editor';
+    isActive: boolean;
+    tokenVersion: number;
+  } | null,
   products: [
     {
       id: 'prod_1',
@@ -694,13 +725,38 @@ export const app = express();
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-// CORS & Preflight handling for Vercel and custom domains
+// Strict origin CORS & Cache-Control handling (No wildcard CORS on authenticated APIs)
 app.use((req: Request, res: Response, next: NextFunction) => {
-  res.header('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin;
+  const host = req.get('host');
+  const allowedOrigins = new Set<string>();
+  if (host) {
+    allowedOrigins.add(`http://${host}`);
+    allowedOrigins.add(`https://${host}`);
+  }
+  if (process.env.APP_URL) {
+    try {
+      allowedOrigins.add(new URL(process.env.APP_URL).origin);
+    } catch {}
+  }
+  if (process.env.VERCEL_URL) {
+    allowedOrigins.add(`https://${process.env.VERCEL_URL}`);
+  }
+
+  if (origin && allowedOrigins.has(origin)) {
+    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Vary', 'Origin');
+  }
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+
+  if (req.path.startsWith('/api/')) {
+    res.header('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.header('Pragma', 'no-cache');
+  }
+
   if (req.method === 'OPTIONS') {
-    return res.sendStatus(200);
+    return res.sendStatus(204);
   }
   next();
 });
@@ -710,6 +766,160 @@ app.use('/uploads', express.static(UPLOADS_DIR));
 app.use('/assets/images', express.static(path.resolve(__dirname, '../public/assets/images')));
 app.use('/src/assets/images', express.static(path.resolve(__dirname, '../public/assets/images')));
 
+// Server-side token & session revocation registries
+const revokedTokens = new Set<string>();
+const revokedSessionIds = new Set<string>();
+
+function decodeJwtClaimsUnsafe(token: string): { iat?: number; session_id?: string; sub?: string } {
+  try {
+    const decoded = jwt.decode(token);
+    if (decoded && typeof decoded === 'object') {
+      return decoded as { iat?: number; session_id?: string; sub?: string };
+    }
+  } catch {}
+  return {};
+}
+
+async function verifyTokenIdentity(token: string): Promise<
+  | {
+      ok: true;
+      user: {
+        id: string;
+        username: string;
+        email: string;
+        role: 'super_admin' | 'editor';
+        authProvider: 'supabase' | 'local';
+        sessionId?: string;
+        appMetadata?: Record<string, any>;
+      };
+    }
+  | { ok: false; status: number; error: string }
+> {
+  if (!token || revokedTokens.has(token)) {
+    return { ok: false, status: 401, error: 'Session has been revoked or expired' };
+  }
+
+  const supa = getSupabase();
+
+  // Path A: Supabase is configured -> Verify EXCLUSIVELY against Supabase Auth + admin_users
+  if (supa) {
+    try {
+      const { data: authData, error: authErr } = await supa.auth.getUser(token);
+      if (authErr || !authData?.user) {
+        return { ok: false, status: 401, error: 'Invalid, expired, or revoked authentication token' };
+      }
+
+      const claims = decodeJwtClaimsUnsafe(token);
+      const appMeta = authData.user.app_metadata || {};
+
+      if (claims.session_id) {
+        if (revokedSessionIds.has(claims.session_id)) {
+          return { ok: false, status: 401, error: 'Session has been logged out' };
+        }
+        if (Array.isArray(appMeta.revoked_session_ids) && appMeta.revoked_session_ids.includes(claims.session_id)) {
+          return { ok: false, status: 401, error: 'Session has been invalidated' };
+        }
+      }
+
+      if (
+        typeof appMeta.tokens_valid_after_sec === 'number' &&
+        typeof claims.iat === 'number' &&
+        claims.iat < appMeta.tokens_valid_after_sec
+      ) {
+        return { ok: false, status: 401, error: 'Session invalidated after credential change. Please sign in again.' };
+      }
+
+      const { data: adminRecord, error: supaErr } = await supa
+        .from('admin_users')
+        .select('id, email, role, is_active')
+        .eq('id', authData.user.id)
+        .maybeSingle();
+
+      if (supaErr || !adminRecord) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Access denied: Account is not registered as an administrator.'
+        };
+      }
+
+      if (!adminRecord.is_active) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Access revoked: Administrator account has been disabled.'
+        };
+      }
+
+      if (adminRecord.role !== 'super_admin' && adminRecord.role !== 'editor') {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Access denied: Invalid administrator role.'
+        };
+      }
+
+      return {
+        ok: true,
+        user: {
+          id: adminRecord.id,
+          username: adminRecord.email.split('@')[0],
+          email: adminRecord.email,
+          role: adminRecord.role,
+          authProvider: 'supabase',
+          sessionId: claims.session_id,
+          appMetadata: appMeta
+        }
+      };
+    } catch {
+      return { ok: false, status: 401, error: 'Invalid or expired session token' };
+    }
+  }
+
+  // Path B: Supabase is NOT configured
+  if (isProductionEnv()) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Authentication unavailable: Supabase configuration is required in production.'
+    };
+  }
+
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET) as {
+      id: string;
+      role: 'super_admin' | 'editor';
+      tv?: number;
+      authProvider?: string;
+    };
+
+    if (decoded.authProvider !== 'local' || !db.adminUser) {
+      return { ok: false, status: 403, error: 'Access denied: Invalid session authority.' };
+    }
+
+    if (decoded.id !== db.adminUser.id || db.adminUser.isActive === false) {
+      return { ok: false, status: 403, error: 'Access revoked: Administrator account is disabled.' };
+    }
+
+    if (decoded.tv !== (db.adminUser.tokenVersion || 1)) {
+      return { ok: false, status: 401, error: 'Session revoked after credential update or logout.' };
+    }
+
+    return {
+      ok: true,
+      user: {
+        id: db.adminUser.id,
+        username: db.adminUser.username,
+        email: db.adminUser.email,
+        role: db.adminUser.role,
+        authProvider: 'local'
+      }
+    };
+  } catch {
+    return { ok: false, status: 401, error: 'Invalid or expired session token' };
+  }
+}
+
 // Authentication Middleware
 export async function authenticateAdmin(req: Request, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
@@ -717,58 +927,15 @@ export async function authenticateAdmin(req: Request, res: Response, next: NextF
     return res.status(401).json({ error: 'Authorization token required' });
   }
 
-  const token = authHeader.split(' ')[1];
-
-  try {
-    const decoded = jwt.verify(token, JWT_SECRET) as {
-      id: string;
-      username: string;
-      role: 'super_admin' | 'editor';
-      authProvider?: 'supabase' | 'local';
-    };
-
-    const supa = getSupabase();
-
-    // If Supabase is connected and session was issued via Supabase, verify live in admin_users
-    if (supa && decoded.authProvider === 'supabase') {
-      const { data: adminRecord, error: supaErr } = await supa
-        .from('admin_users')
-        .select('id, email, role, is_active')
-        .eq('id', decoded.id)
-        .single();
-
-      if (supaErr || !adminRecord || !adminRecord.is_active) {
-        return res.status(403).json({
-          error: 'Access revoked: Administrator account has been disabled or removed.'
-        });
-      }
-
-      (req as any).user = {
-        id: adminRecord.id,
-        username: adminRecord.email.split('@')[0],
-        email: adminRecord.email,
-        role: adminRecord.role,
-        authProvider: 'supabase'
-      };
-      return next();
-    }
-
-    // Verify authorized local session
-    if (decoded.id === db.adminUser.id) {
-      (req as any).user = {
-        id: db.adminUser.id,
-        username: db.adminUser.username,
-        email: db.adminUser.email,
-        role: db.adminUser.role,
-        authProvider: 'local'
-      };
-      return next();
-    }
-
-    return res.status(403).json({ error: 'Access denied: Invalid session authority.' });
-  } catch (err) {
-    return res.status(401).json({ error: 'Invalid or expired session token' });
+  const token = authHeader.slice(7).trim();
+  const verification = await verifyTokenIdentity(token);
+  if (!verification.ok) {
+    return res.status(verification.status).json({ error: verification.error });
   }
+
+  (req as any).user = verification.user;
+  (req as any).authToken = token;
+  return next();
 }
 
 // Middleware: Enforce Super Admin Permissions
@@ -784,58 +951,127 @@ export function requireSuperAdmin(req: Request, res: Response, next: NextFunctio
 
 // ---------------- REST API ROUTES ----------------
 
-// Auth endpoints
-app.post('/api/auth/login', async (req: Request, res: Response) => {
-  const { username, password } = req.body;
-  if (!username || !password) {
-    return res.status(400).json({ error: 'Username and password are required' });
+// Setup Status & One-Time Local Setup (Strictly disabled when Supabase is configured or in production)
+app.get('/api/auth/setup-status', (_req: Request, res: Response) => {
+  const supaConfigured = isSupabaseConfigured();
+  const prod = isProductionEnv();
+  return res.json({
+    supabaseConfigured: supaConfigured,
+    needsSetup: !supaConfigured && !prod && !db.adminUser,
+    productionBlocked: !supaConfigured && prod
+  });
+});
+
+app.post('/api/auth/setup', (req: Request, res: Response) => {
+  if (isSupabaseConfigured()) {
+    return res.status(403).json({ error: 'Initial local setup is disabled when Supabase is configured.' });
+  }
+  if (isProductionEnv()) {
+    return res.status(403).json({ error: 'Initial local setup is disabled in production.' });
+  }
+  if (db.adminUser) {
+    return res.status(403).json({ error: 'Administrator account is already claimed.' });
   }
 
-  // Path A: Supabase Authoritative Authentication (When Supabase is connected)
-  if (supabase) {
+  const { email, username, password } = req.body || {};
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanUsername = String(username || cleanEmail.split('@')[0] || '').trim();
+  const cleanPassword = String(password || '').trim();
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return res.status(400).json({ error: 'A valid administrator email address is required.' });
+  }
+  if (cleanUsername.length < 3) {
+    return res.status(400).json({ error: 'Username must be at least 3 characters long.' });
+  }
+  if (cleanPassword.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+  }
+
+  db.adminUser = {
+    id: `admin_${crypto.randomUUID()}`,
+    username: cleanUsername,
+    email: cleanEmail,
+    passwordHash: bcrypt.hashSync(cleanPassword, 12),
+    role: 'super_admin',
+    isActive: true,
+    tokenVersion: 1
+  };
+  saveDatabase(db);
+
+  const token = jwt.sign(
+    {
+      id: db.adminUser.id,
+      role: db.adminUser.role,
+      tv: db.adminUser.tokenVersion,
+      authProvider: 'local'
+    },
+    JWT_SECRET,
+    { expiresIn: '12h' }
+  );
+
+  return res.status(201).json({
+    token,
+    user: {
+      id: db.adminUser.id,
+      username: db.adminUser.username,
+      email: db.adminUser.email,
+      role: db.adminUser.role
+    }
+  });
+});
+
+// Auth endpoints
+app.post('/api/auth/login', async (req: Request, res: Response) => {
+  const { email, username, password } = req.body || {};
+  const identifier = String(email || username || '').trim();
+  if (!identifier || !password) {
+    return res.status(400).json({ error: 'Email and password are required' });
+  }
+
+  const supa = getSupabase();
+
+  // Path A: Supabase Authoritative Authentication ONLY (When Supabase is configured)
+  if (supa) {
     try {
-      const emailInput = String(username).trim();
-      const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
-        email: emailInput,
+      const authClient = createEphemeralAuthClient();
+      if (!authClient) {
+        return res.status(500).json({ error: 'Authentication client initialization error' });
+      }
+
+      const { data: authData, error: authError } = await authClient.auth.signInWithPassword({
+        email: identifier,
         password: String(password)
       });
 
-      if (authError || !authData.user) {
+      if (authError || !authData?.user || !authData?.session) {
         return res.status(401).json({ error: 'Invalid email or password' });
       }
 
       // Query admin_users table for authorization & active status
-      const { data: adminRecord, error: adminErr } = await supabase
+      const { data: adminRecord, error: adminErr } = await supa
         .from('admin_users')
         .select('id, email, role, is_active')
         .eq('id', authData.user.id)
-        .single();
+        .maybeSingle();
 
       if (adminErr || !adminRecord) {
+        await supa.auth.admin.signOut(authData.session.access_token, 'global').catch(() => {});
         return res.status(403).json({
           error: 'Access denied: Account authenticated in Supabase but not authorized in admin_users.'
         });
       }
 
       if (!adminRecord.is_active) {
+        await supa.auth.admin.signOut(authData.session.access_token, 'global').catch(() => {});
         return res.status(403).json({
           error: 'Access denied: Administrator account has been deactivated.'
         });
       }
 
-      const token = jwt.sign(
-        {
-          id: adminRecord.id,
-          username: adminRecord.email.split('@')[0],
-          role: adminRecord.role,
-          authProvider: 'supabase'
-        },
-        JWT_SECRET,
-        { expiresIn: '7d' }
-      );
-
+      // Return genuine Supabase Auth access token (never local JWT)
       return res.json({
-        token,
+        token: authData.session.access_token,
         user: {
           id: adminRecord.id,
           username: adminRecord.email.split('@')[0],
@@ -843,30 +1079,52 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
           role: adminRecord.role
         }
       });
-    } catch (err: any) {
+    } catch {
       return res.status(500).json({ error: 'Authentication service error' });
     }
   }
 
-  // Path B: Autonomous Local Mode (Only active when Supabase is NOT connected)
+  // Path B: Autonomous Non-Production Local Mode (STRICTLY disabled when Supabase is configured or in production)
+  if (isProductionEnv()) {
+    return res.status(503).json({
+      error: 'Authentication unavailable: Supabase configuration is required in production.'
+    });
+  }
+
   const admin = db.adminUser;
-  const inputIdentifier = String(username).trim().toLowerCase();
+  if (!admin) {
+    return res.status(403).json({
+      error: 'No administrator account configured. Complete initial setup first.',
+      needsSetup: true
+    });
+  }
+
+  if (admin.isActive === false) {
+    return res.status(403).json({ error: 'Access denied: Administrator account has been deactivated.' });
+  }
+
+  const inputIdentifier = identifier.toLowerCase();
   const currentUsername = (admin.username || '').toLowerCase();
   const currentEmail = (admin.email || '').toLowerCase();
 
   if (inputIdentifier !== currentUsername && inputIdentifier !== currentEmail) {
-    return res.status(401).json({ error: 'Invalid username or password' });
+    return res.status(401).json({ error: 'Invalid email or password' });
   }
 
   const isMatch = bcrypt.compareSync(String(password), admin.passwordHash);
   if (!isMatch) {
-    return res.status(401).json({ error: 'Invalid username or password' });
+    return res.status(401).json({ error: 'Invalid email or password' });
   }
 
   const token = jwt.sign(
-    { id: admin.id, username: admin.username, role: admin.role, authProvider: 'local' },
+    {
+      id: admin.id,
+      role: admin.role,
+      tv: admin.tokenVersion || 1,
+      authProvider: 'local'
+    },
     JWT_SECRET,
-    { expiresIn: '7d' }
+    { expiresIn: '12h' }
   );
 
   return res.json({
@@ -880,60 +1138,153 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   });
 });
 
-app.get('/api/auth/me', authenticateAdmin, (req: Request, res: Response) => {
+app.post('/api/auth/logout', authenticateAdmin, async (req: Request, res: Response) => {
   const user = (req as any).user;
-  return res.json({ user });
+  const token = (req as any).authToken as string;
+
+  revokedTokens.add(token);
+  if (user?.sessionId) {
+    revokedSessionIds.add(user.sessionId);
+  }
+
+  const supa = getSupabase();
+  if (supa && user.authProvider === 'supabase') {
+    try {
+      await supa.auth.admin.signOut(token, 'local').catch(() => {});
+      if (user.sessionId) {
+        const existingRevoked: string[] = Array.isArray(user.appMetadata?.revoked_session_ids)
+          ? user.appMetadata.revoked_session_ids
+          : [];
+        const updatedRevoked = [...new Set([...existingRevoked, user.sessionId])].slice(-20);
+        await supa.auth.admin
+          .updateUserById(user.id, {
+            app_metadata: {
+              ...(user.appMetadata || {}),
+              revoked_session_ids: updatedRevoked
+            }
+          })
+          .catch(() => {});
+      }
+    } catch {}
+    return res.json({ success: true, message: 'Session terminated.' });
+  }
+
+  if (db.adminUser) {
+    db.adminUser.tokenVersion = (db.adminUser.tokenVersion || 1) + 1;
+    saveDatabase(db);
+  }
+  return res.json({ success: true, message: 'Session terminated.' });
 });
 
-app.post('/api/auth/change-credentials', authenticateAdmin, requireSuperAdmin, async (req: Request, res: Response) => {
-  const { currentPassword, newUsername, newEmail, newPassword } = req.body;
+app.get('/api/auth/me', authenticateAdmin, (req: Request, res: Response) => {
   const user = (req as any).user;
+  return res.json({
+    user: {
+      id: user.id,
+      username: user.username,
+      email: user.email,
+      role: user.role
+    }
+  });
+});
+
+async function handleChangeCredentials(req: Request, res: Response) {
+  const { currentPassword, newUsername, newEmail, newPassword } = req.body || {};
+  const user = (req as any).user;
+  const currentToken = (req as any).authToken as string;
 
   if (!currentPassword) {
     return res.status(400).json({ error: 'Current password is required to update credentials' });
   }
 
-  // If Supabase is connected: Update through Supabase Auth Admin API
-  if (supabase && user.authProvider === 'supabase') {
+  const supa = getSupabase();
+
+  // Supabase Path (Exclusively used when Supabase is configured)
+  if (supa) {
     try {
-      const { error: verifyErr } = await supabase.auth.signInWithPassword({
+      const authClient = createEphemeralAuthClient();
+      if (!authClient) {
+        return res.status(500).json({ error: 'Authentication client unavailable' });
+      }
+
+      const { data: verifyData, error: verifyErr } = await authClient.auth.signInWithPassword({
         email: user.email,
         password: String(currentPassword)
       });
 
-      if (verifyErr) {
+      if (verifyErr || !verifyData?.user) {
         return res.status(401).json({ error: 'Current password does not match' });
       }
 
+      // Immediately terminate the temporary verification session
+      if (verifyData.session?.access_token) {
+        await supa.auth.admin.signOut(verifyData.session.access_token, 'local').catch(() => {});
+      }
+
       const updatePayload: any = {};
-      if (newPassword) {
-        if (String(newPassword).length < 8) {
+      const cleanNewEmail = newEmail ? String(newEmail).trim().toLowerCase() : undefined;
+      const cleanNewPassword = newPassword ? String(newPassword).trim() : undefined;
+
+      if (cleanNewPassword) {
+        if (cleanNewPassword.length < 8) {
           return res.status(400).json({ error: 'New password must be at least 8 characters long' });
         }
-        updatePayload.password = String(newPassword).trim();
-      }
-      if (newEmail) {
-        updatePayload.email = String(newEmail).trim();
+        updatePayload.password = cleanNewPassword;
       }
 
-      if (Object.keys(updatePayload).length > 0) {
-        const { error: updateErr } = await supabase.auth.admin.updateUserById(user.id, updatePayload);
-        if (updateErr) {
-          return res.status(400).json({ error: updateErr.message });
+      if (cleanNewEmail && cleanNewEmail !== user.email.toLowerCase()) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanNewEmail)) {
+          return res.status(400).json({ error: 'Please provide a valid email address' });
         }
+        updatePayload.email = cleanNewEmail;
+        updatePayload.email_confirm = true;
+      }
 
-        if (newEmail) {
-          await supabase.from('admin_users').update({ email: newEmail.trim() }).eq('id', user.id);
+      const validAfterSec = Math.floor(Date.now() / 1000) + 1;
+      updatePayload.app_metadata = {
+        ...(user.appMetadata || {}),
+        tokens_valid_after_sec: validAfterSec,
+        revoked_session_ids: user.sessionId
+          ? [...new Set([...(user.appMetadata?.revoked_session_ids || []), user.sessionId])].slice(-20)
+          : user.appMetadata?.revoked_session_ids || []
+      };
+
+      const { error: updateErr } = await supa.auth.admin.updateUserById(user.id, updatePayload);
+      if (updateErr) {
+        return res.status(400).json({ error: updateErr.message });
+      }
+
+      if (cleanNewEmail && cleanNewEmail !== user.email.toLowerCase()) {
+        const { error: adminEmailErr } = await supa
+          .from('admin_users')
+          .update({ email: cleanNewEmail })
+          .eq('id', user.id);
+        if (adminEmailErr) {
+          return res.status(400).json({ error: `Email updated in Auth but failed in admin_users: ${adminEmailErr.message}` });
         }
+      }
+
+      // Revoke ALL existing sessions globally in Supabase Auth & local registry
+      revokedTokens.add(currentToken);
+      if (user.sessionId) {
+        revokedSessionIds.add(user.sessionId);
+      }
+      await supa.auth.admin.signOut(currentToken, 'global').catch(() => {});
+
+      // Wait until validAfterSec boundary passes so immediate subsequent login receives fresh valid iat
+      const msToWait = Math.max(0, validAfterSec * 1000 - Date.now());
+      if (msToWait > 0) {
+        await new Promise((resolve) => setTimeout(resolve, msToWait + 50));
       }
 
       return res.json({
         success: true,
-        message: 'Supabase administrator credentials updated successfully',
+        reauthRequired: true,
+        message: 'Supabase administrator credentials updated and all existing sessions revoked. Please sign in with your new credentials.',
         user: {
           id: user.id,
-          username: (newEmail || user.email).split('@')[0],
-          email: newEmail || user.email,
+          username: (cleanNewEmail || user.email).split('@')[0],
+          email: cleanNewEmail || user.email,
           role: user.role
         }
       });
@@ -942,33 +1293,38 @@ app.post('/api/auth/change-credentials', authenticateAdmin, requireSuperAdmin, a
     }
   }
 
-  // Local Mode: Update db.adminUser
+  // Non-production Local Mode
+  if (isProductionEnv() || !db.adminUser) {
+    return res.status(403).json({ error: 'Local credential management unavailable.' });
+  }
+
   const isMatch = bcrypt.compareSync(String(currentPassword), db.adminUser.passwordHash);
   if (!isMatch) {
     return res.status(401).json({ error: 'Current password does not match' });
   }
 
-  if (newUsername) db.adminUser.username = String(newUsername).trim();
-  if (newEmail) db.adminUser.email = String(newEmail).trim();
+  if (newUsername && String(newUsername).trim().length >= 3) {
+    db.adminUser.username = String(newUsername).trim();
+  }
+  if (newEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(newEmail).trim())) {
+    db.adminUser.email = String(newEmail).trim().toLowerCase();
+  }
   if (newPassword) {
-    if (String(newPassword).length < 8) {
+    if (String(newPassword).trim().length < 8) {
       return res.status(400).json({ error: 'New password must be at least 8 characters long' });
     }
-    db.adminUser.passwordHash = bcrypt.hashSync(String(newPassword).trim(), 10);
+    db.adminUser.passwordHash = bcrypt.hashSync(String(newPassword).trim(), 12);
   }
 
+  // Increment tokenVersion to invalidate all existing local sessions
+  revokedTokens.add(currentToken);
+  db.adminUser.tokenVersion = (db.adminUser.tokenVersion || 1) + 1;
   saveDatabase(db);
-
-  const token = jwt.sign(
-    { id: db.adminUser.id, username: db.adminUser.username, role: db.adminUser.role, authProvider: 'local' },
-    JWT_SECRET,
-    { expiresIn: '7d' }
-  );
 
   return res.json({
     success: true,
-    message: 'Admin credentials updated successfully',
-    token,
+    reauthRequired: true,
+    message: 'Admin credentials updated and existing sessions revoked. Please sign in with your new credentials.',
     user: {
       id: db.adminUser.id,
       username: db.adminUser.username,
@@ -976,18 +1332,10 @@ app.post('/api/auth/change-credentials', authenticateAdmin, requireSuperAdmin, a
       role: db.adminUser.role
     }
   });
-});
+}
 
-app.post('/api/auth/change-password', authenticateAdmin, requireSuperAdmin, async (req: Request, res: Response) => {
-  const { currentPassword, newPassword } = req.body;
-  if (!currentPassword || !newPassword) {
-    return res.status(400).json({ error: 'Both current and new password are required' });
-  }
-
-  // Delegate to change-credentials for unified logic
-  (req as any).body = { currentPassword, newPassword };
-  return (app as any)._router.handle(req, res, () => {});
-});
+app.post('/api/auth/change-credentials', authenticateAdmin, requireSuperAdmin, handleChangeCredentials);
+app.post('/api/auth/change-password', authenticateAdmin, requireSuperAdmin, handleChangeCredentials);
 
 // ---------------- SUPABASE ENTITY MAPPERS ----------------
 function mapProductFromDb(row: any) {
@@ -1173,7 +1521,23 @@ function mapEnquiryToDb(e: any) {
 }
 
 // ---------------- PRODUCTS ENDPOINTS ----------------
+async function ensureAdminForDrafts(req: Request, res: Response): Promise<boolean> {
+  if (req.query.admin !== 'true') return true;
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authorization token required to access draft items' });
+    return false;
+  }
+  const verification = await verifyTokenIdentity(authHeader.slice(7).trim());
+  if (!verification.ok) {
+    res.status(verification.status).json({ error: verification.error });
+    return false;
+  }
+  return true;
+}
+
 app.get('/api/products', async (req: Request, res: Response) => {
+  if (!(await ensureAdminForDrafts(req, res))) return;
   const includeUnpublished = req.query.admin === 'true';
   const supa = getSupabase();
 
@@ -1187,14 +1551,12 @@ app.get('/api/products', async (req: Request, res: Response) => {
 
       const { data, error } = await query;
       if (!error && data) {
-        // If Supabase table is empty, auto-seed with initial luxury catalogue
         if (data.length === 0 && db.products && db.products.length > 0) {
           try {
             const rowsToInsert = db.products.map(mapProductToDb);
             const { data: inserted, error: insertErr } = await supa.from('products').insert(rowsToInsert).select();
             if (!insertErr && inserted && inserted.length > 0) {
-              const mapped = inserted.map(mapProductFromDb);
-              return res.json(mapped);
+              return res.json(inserted.map(mapProductFromDb));
             }
           } catch (seedErr) {
             console.warn('Auto-seed products error:', seedErr);
@@ -1203,7 +1565,7 @@ app.get('/api/products', async (req: Request, res: Response) => {
           return res.json(data.map(mapProductFromDb));
         }
       } else if (error) {
-        console.warn('Supabase products fetch failed, using memory cache:', error.message);
+        console.warn('Supabase products fetch failed:', error.message);
       }
     } catch (err) {
       console.warn('Supabase query error on /api/products:', err);
@@ -1217,18 +1579,38 @@ app.get('/api/products', async (req: Request, res: Response) => {
 
 app.get('/api/products/:slugOrId', async (req: Request, res: Response) => {
   const { slugOrId } = req.params;
+  if (!slugOrId || !/^[a-zA-Z0-9_-]+$/.test(slugOrId)) {
+    return res.status(400).json({ error: 'Invalid product identifier' });
+  }
+
+  let isAdminViewer = false;
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const v = await verifyTokenIdentity(authHeader.slice(7).trim());
+    isAdminViewer = v.ok;
+  }
+
   const supa = getSupabase();
 
   if (supa) {
     try {
-      const { data, error } = await supa
-        .from('products')
-        .select('*')
-        .or(`slug.eq.${slugOrId},id.eq.${slugOrId}`)
-        .maybeSingle();
+      let found: any = null;
+      const bySlug = await supa.from('products').select('*').eq('slug', slugOrId).maybeSingle();
+      if (!bySlug.error && bySlug.data) {
+        found = bySlug.data;
+      } else {
+        const byId = await supa.from('products').select('*').eq('id', slugOrId).maybeSingle();
+        if (!byId.error && byId.data) {
+          found = byId.data;
+        }
+      }
 
-      if (!error && data) {
-        return res.json(mapProductFromDb(data));
+      if (found) {
+        const mapped = mapProductFromDb(found);
+        if (!mapped?.published && !isAdminViewer) {
+          return res.status(404).json({ error: 'Product not found' });
+        }
+        return res.json(mapped);
       }
     } catch (err) {
       console.warn('Supabase error on get /api/products/:slugOrId:', err);
@@ -1236,7 +1618,7 @@ app.get('/api/products/:slugOrId', async (req: Request, res: Response) => {
   }
 
   const product = db.products.find((p: any) => p.slug === slugOrId || p.id === slugOrId);
-  if (!product) {
+  if (!product || (!product.published && !isAdminViewer)) {
     return res.status(404).json({ error: 'Product not found' });
   }
   return res.json(product);
@@ -1383,13 +1765,20 @@ app.post('/api/products/:id/duplicate', authenticateAdmin, async (req: Request, 
   };
 
   if (supa) {
-    const dbRow = mapProductToDb(duplicate);
-    const { data, error } = await supa.from('products').insert(dbRow).select().single();
-    if (!error && data) {
-      const mapped = mapProductFromDb(data);
-      db.products.push(mapped);
-      saveDatabase(db);
-      return res.status(201).json(mapped);
+    try {
+      const dbRow = mapProductToDb(duplicate);
+      const { data, error } = await supa.from('products').insert(dbRow).select().single();
+      if (error) {
+        return res.status(400).json({ error: `Failed to duplicate product in Supabase: ${error.message}` });
+      }
+      if (data) {
+        const mapped = mapProductFromDb(data);
+        db.products.push(mapped);
+        saveDatabase(db);
+        return res.status(201).json(mapped);
+      }
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while duplicating product' });
     }
   }
 
@@ -1400,6 +1789,7 @@ app.post('/api/products/:id/duplicate', authenticateAdmin, async (req: Request, 
 
 // ---------------- COLLECTIONS ENDPOINTS ----------------
 app.get('/api/collections', async (req: Request, res: Response) => {
+  if (!(await ensureAdminForDrafts(req, res))) return;
   const includeUnpublished = req.query.admin === 'true';
   const supa = getSupabase();
 
@@ -1461,14 +1851,17 @@ app.post('/api/collections', authenticateAdmin, async (req: Request, res: Respon
     try {
       const dbRow = mapCollectionToDb(newCol);
       const { data, error } = await supa.from('collections').upsert(dbRow).select().single();
-      if (!error && data) {
+      if (error) {
+        return res.status(400).json({ error: `Failed to create collection in Supabase: ${error.message}` });
+      }
+      if (data) {
         const mapped = mapCollectionFromDb(data);
         db.collections.push(mapped);
         saveDatabase(db);
         return res.status(201).json(mapped);
       }
-    } catch (err) {
-      console.warn('Supabase create collection exception:', err);
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while creating collection' });
     }
   }
 
@@ -1494,15 +1887,18 @@ app.put('/api/collections/:id', authenticateAdmin, async (req: Request, res: Res
 
       const dbRow = mapCollectionToDb(updatedCol);
       const { data, error } = await supa.from('collections').upsert(dbRow).select().single();
-      if (!error && data) {
+      if (error) {
+        return res.status(400).json({ error: `Failed to update collection in Supabase: ${error.message}` });
+      }
+      if (data) {
         const mapped = mapCollectionFromDb(data);
         const index = db.collections.findIndex((c: any) => c.id === id);
         if (index !== -1) db.collections[index] = mapped;
         saveDatabase(db);
         return res.json(mapped);
       }
-    } catch (err) {
-      console.warn('Supabase update collection error:', err);
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while updating collection' });
     }
   }
 
@@ -1522,9 +1918,12 @@ app.delete('/api/collections/:id', authenticateAdmin, requireSuperAdmin, async (
 
   if (supa) {
     try {
-      await supa.from('collections').delete().eq('id', id);
-    } catch (err) {
-      console.warn('Supabase delete collection error:', err);
+      const { error } = await supa.from('collections').delete().eq('id', id);
+      if (error) {
+        return res.status(400).json({ error: `Failed to delete collection in Supabase: ${error.message}` });
+      }
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while deleting collection' });
     }
   }
 
@@ -1535,6 +1934,7 @@ app.delete('/api/collections/:id', authenticateAdmin, requireSuperAdmin, async (
 
 // ---------------- FRAGRANCES ENDPOINTS ----------------
 app.get('/api/fragrances', async (req: Request, res: Response) => {
+  if (!(await ensureAdminForDrafts(req, res))) return;
   const includeUnpublished = req.query.admin === 'true';
   const supa = getSupabase();
 
@@ -1594,14 +1994,17 @@ app.post('/api/fragrances', authenticateAdmin, async (req: Request, res: Respons
     try {
       const dbRow = mapFragranceToDb(newFrag);
       const { data, error } = await supa.from('fragrances').upsert(dbRow).select().single();
-      if (!error && data) {
+      if (error) {
+        return res.status(400).json({ error: `Failed to create fragrance in Supabase: ${error.message}` });
+      }
+      if (data) {
         const mapped = mapFragranceFromDb(data);
         db.fragrances.push(mapped);
         saveDatabase(db);
         return res.status(201).json(mapped);
       }
-    } catch (err) {
-      console.warn('Supabase fragrance create error:', err);
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while creating fragrance' });
     }
   }
 
@@ -1627,15 +2030,18 @@ app.put('/api/fragrances/:id', authenticateAdmin, async (req: Request, res: Resp
 
       const dbRow = mapFragranceToDb(updatedFrag);
       const { data, error } = await supa.from('fragrances').upsert(dbRow).select().single();
-      if (!error && data) {
+      if (error) {
+        return res.status(400).json({ error: `Failed to update fragrance in Supabase: ${error.message}` });
+      }
+      if (data) {
         const mapped = mapFragranceFromDb(data);
         const index = db.fragrances.findIndex((f: any) => f.id === id);
         if (index !== -1) db.fragrances[index] = mapped;
         saveDatabase(db);
         return res.json(mapped);
       }
-    } catch (err) {
-      console.warn('Supabase update fragrance error:', err);
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while updating fragrance' });
     }
   }
 
@@ -1655,9 +2061,12 @@ app.delete('/api/fragrances/:id', authenticateAdmin, requireSuperAdmin, async (r
 
   if (supa) {
     try {
-      await supa.from('fragrances').delete().eq('id', id);
-    } catch (err) {
-      console.warn('Supabase delete fragrance error:', err);
+      const { error } = await supa.from('fragrances').delete().eq('id', id);
+      if (error) {
+        return res.status(400).json({ error: `Failed to delete fragrance in Supabase: ${error.message}` });
+      }
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while deleting fragrance' });
     }
   }
 
@@ -1668,7 +2077,11 @@ app.delete('/api/fragrances/:id', authenticateAdmin, requireSuperAdmin, async (r
 
 // ---------------- PAGE SECTIONS ENDPOINTS ----------------
 app.get('/api/sections', async (req: Request, res: Response) => {
+  if (!(await ensureAdminForDrafts(req, res))) return;
   const page = (req.query.page as string) || 'home';
+  if (page === 'settings') {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   const includeHidden = req.query.admin === 'true';
   const supa = getSupabase();
 
@@ -1727,14 +2140,17 @@ app.post('/api/sections', authenticateAdmin, async (req: Request, res: Response)
     try {
       const dbRow = mapSectionToDb(newSec);
       const { data, error } = await supa.from('page_sections').upsert(dbRow).select().single();
-      if (!error && data) {
+      if (error) {
+        return res.status(400).json({ error: `Failed to create section in Supabase: ${error.message}` });
+      }
+      if (data) {
         const mapped = mapSectionFromDb(data);
         db.sections.push(mapped);
         saveDatabase(db);
         return res.status(201).json(mapped);
       }
-    } catch (err) {
-      console.warn('Supabase create section error:', err);
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while creating section' });
     }
   }
 
@@ -1760,15 +2176,18 @@ app.put('/api/sections/:id', authenticateAdmin, async (req: Request, res: Respon
 
       const dbRow = mapSectionToDb(updatedSec);
       const { data, error } = await supa.from('page_sections').upsert(dbRow).select().single();
-      if (!error && data) {
+      if (error) {
+        return res.status(400).json({ error: `Failed to update section in Supabase: ${error.message}` });
+      }
+      if (data) {
         const mapped = mapSectionFromDb(data);
         const index = db.sections.findIndex((s: any) => s.id === id);
         if (index !== -1) db.sections[index] = mapped;
         saveDatabase(db);
         return res.json(mapped);
       }
-    } catch (err) {
-      console.warn('Supabase update section error:', err);
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while updating section' });
     }
   }
 
@@ -1795,13 +2214,17 @@ app.post('/api/sections/reorder', authenticateAdmin, async (req: Request, res: R
 
     if (supa) {
       try {
-        await Promise.all(
+        const results = await Promise.all(
           orderedIds.map((id: string, index: number) =>
             supa.from('page_sections').update({ display_order: index + 1 }).eq('id', id)
           )
         );
-      } catch (err) {
-        console.warn('Supabase reorder sections error:', err);
+        const firstErr = results.find((r: any) => r?.error)?.error;
+        if (firstErr) {
+          return res.status(400).json({ error: `Failed to reorder sections in Supabase: ${firstErr.message}` });
+        }
+      } catch (err: any) {
+        return res.status(500).json({ error: err.message || 'Database error while reordering sections' });
       }
     }
   }
@@ -1814,9 +2237,12 @@ app.delete('/api/sections/:id', authenticateAdmin, requireSuperAdmin, async (req
 
   if (supa) {
     try {
-      await supa.from('page_sections').delete().eq('id', id);
-    } catch (err) {
-      console.warn('Supabase delete section error:', err);
+      const { error } = await supa.from('page_sections').delete().eq('id', id);
+      if (error) {
+        return res.status(400).json({ error: `Failed to delete section in Supabase: ${error.message}` });
+      }
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while deleting section' });
     }
   }
 
@@ -1864,12 +2290,11 @@ app.put('/api/settings', authenticateAdmin, requireSuperAdmin, async (req: Reque
   if (req.body.design) {
     db.designSettings = { ...db.designSettings, ...req.body.design };
   }
-  saveDatabase(db);
 
   const supa = getSupabase();
   if (supa) {
     try {
-      await supa.from('page_sections').upsert({
+      const { error } = await supa.from('page_sections').upsert({
         id: 'sec_settings_brand',
         page: 'settings',
         section_key: 'brand_settings',
@@ -1882,11 +2307,15 @@ app.put('/api/settings', authenticateAdmin, requireSuperAdmin, async (req: Reque
         visible: true,
         display_order: 0
       });
-    } catch (err) {
-      console.warn('Supabase save settings error:', err);
+      if (error) {
+        return res.status(400).json({ error: `Failed to save settings in Supabase: ${error.message}` });
+      }
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while saving settings' });
     }
   }
 
+  saveDatabase(db);
   return res.json({
     global: db.globalSettings,
     design: db.designSettings
@@ -1894,13 +2323,23 @@ app.put('/api/settings', authenticateAdmin, requireSuperAdmin, async (req: Reque
 });
 
 // ---------------- MEDIA LIBRARY ENDPOINTS ----------------
-app.get('/api/media', (req: Request, res: Response) => {
+app.get('/api/media', authenticateAdmin, (req: Request, res: Response) => {
   return res.json(db.mediaItems);
 });
 
+const ALLOWED_IMAGE_MIMES: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm'
+};
+
 app.post('/api/media/upload', authenticateAdmin, async (req: Request, res: Response) => {
   const { name, dataUrl, folder, type } = req.body;
-  if (!dataUrl || !name) {
+  if (!dataUrl || !name || typeof dataUrl !== 'string' || typeof name !== 'string') {
     return res.status(400).json({ error: 'Name and dataUrl are required' });
   }
 
@@ -1909,50 +2348,73 @@ app.post('/api/media/upload', authenticateAdmin, async (req: Request, res: Respo
 
   try {
     if (dataUrl.startsWith('data:')) {
-      const matches = dataUrl.match(/^data:([A-Za-z-+/]+);base64,(.+)$/);
-      if (matches && matches.length === 3) {
-        const mimeType = matches[1];
-        const ext = mimeType.split('/')[1] || 'jpg';
-        const cleanName = name.replace(/[^a-zA-Z0-9]/g, '_');
-        const filename = `media_${Date.now()}_${cleanName}.${ext}`;
+      const matches = dataUrl.match(/^data:([a-zA-Z0-9]+\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      if (!matches || matches.length !== 3) {
+        return res.status(400).json({ error: 'Invalid media payload format' });
+      }
+      const mimeType = matches[1].toLowerCase();
+      const ext = ALLOWED_IMAGE_MIMES[mimeType];
+      if (!ext) {
+        return res.status(400).json({ error: 'Unsupported media file type. Allowed: PNG, JPG, WEBP, GIF, MP4, WEBM.' });
+      }
 
-        // Attempt Supabase Storage Upload if configured
-        if (supa) {
-          try {
-            const buffer = Buffer.from(matches[2], 'base64');
-            const { data: uploadData, error: uploadErr } = await supa.storage
+      const cleanName = name.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 60) || 'asset';
+      const filename = `media_${Date.now()}_${cleanName}.${ext}`;
+
+      // Attempt Supabase Storage Upload if configured
+      if (supa) {
+        try {
+          const buffer = Buffer.from(matches[2], 'base64');
+          let { data: uploadData, error: uploadErr } = await supa.storage
+            .from('immerse-lume-media')
+            .upload(filename, buffer, {
+              contentType: mimeType,
+              upsert: true
+            });
+
+          // If bucket does not exist yet, auto-create public bucket and retry once
+          if (uploadErr && /bucket/i.test(uploadErr.message || '')) {
+            await supa.storage.createBucket('immerse-lume-media', { public: true }).catch(() => {});
+            const retry = await supa.storage
               .from('immerse-lume-media')
               .upload(filename, buffer, {
                 contentType: mimeType,
                 upsert: true
               });
+            uploadData = retry.data;
+            uploadErr = retry.error;
+          }
 
-            if (!uploadErr && uploadData) {
-              const { data: publicUrlData } = supa.storage
-                .from('immerse-lume-media')
-                .getPublicUrl(filename);
-              if (publicUrlData?.publicUrl) {
-                fileUrl = publicUrlData.publicUrl;
-              }
-            } else {
-              console.warn('Supabase storage bucket upload notice (using inline image):', uploadErr?.message);
-              fileUrl = dataUrl;
+          if (!uploadErr && uploadData) {
+            const { data: publicUrlData } = supa.storage
+              .from('immerse-lume-media')
+              .getPublicUrl(filename);
+            if (publicUrlData?.publicUrl) {
+              fileUrl = publicUrlData.publicUrl;
             }
-          } catch (storageErr) {
-            console.warn('Storage upload error, using dataUrl fallback:', storageErr);
+          } else {
+            console.warn('Supabase storage bucket upload notice (using inline media):', uploadErr?.message);
             fileUrl = dataUrl;
           }
-        } else {
-          // Local filesystem fallback
-          try {
-            const filePath = path.join(UPLOADS_DIR, filename);
-            fs.writeFileSync(filePath, Buffer.from(matches[2], 'base64'));
+        } catch (storageErr) {
+          console.warn('Storage upload error, using dataUrl fallback:', storageErr);
+          fileUrl = dataUrl;
+        }
+      } else {
+        // Local filesystem fallback with strict path confinement
+        try {
+          const baseDir = path.resolve(UPLOADS_DIR);
+          const resolvedPath = path.resolve(baseDir, filename);
+          if (resolvedPath.startsWith(baseDir + path.sep)) {
+            fs.writeFileSync(resolvedPath, Buffer.from(matches[2], 'base64'));
             fileUrl = `/uploads/${filename}`;
-          } catch (e) {
-            fileUrl = dataUrl;
           }
+        } catch {
+          fileUrl = dataUrl;
         }
       }
+    } else if (!/^https?:\/\//i.test(dataUrl) && !dataUrl.startsWith('/assets/')) {
+      return res.status(400).json({ error: 'Invalid media URL scheme' });
     }
 
     const newMedia = {
@@ -2040,9 +2502,22 @@ app.put('/api/enquiries/:id/status', authenticateAdmin, async (req: Request, res
   const supa = getSupabase();
   if (supa) {
     try {
-      await supa.from('enquiries').update({ status }).eq('id', id);
-    } catch (err) {
-      console.warn('Supabase enquiry status update error:', err);
+      const { data, error } = await supa.from('enquiries').update({ status }).eq('id', id).select().maybeSingle();
+      if (error) {
+        return res.status(400).json({ error: `Failed to update enquiry status in Supabase: ${error.message}` });
+      }
+      if (!data) {
+        return res.status(404).json({ error: 'Enquiry not found' });
+      }
+      const mapped = mapEnquiryFromDb(data);
+      const localEnq = db.enquiries.find((e: any) => e.id === id);
+      if (localEnq) {
+        localEnq.status = status;
+        saveDatabase(db);
+      }
+      return res.json(mapped);
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Database error while updating enquiry status' });
     }
   }
 
@@ -2055,8 +2530,8 @@ app.put('/api/enquiries/:id/status', authenticateAdmin, async (req: Request, res
   return res.json(enquiry);
 });
 
-// Supabase Status & SQL Schema Generator (Protected - Admin only)
-app.get('/api/supabase/status', authenticateAdmin, (req: Request, res: Response) => {
+// Supabase Status & SQL Schema Generator (Protected - Super Admin only)
+app.get('/api/supabase/status', authenticateAdmin, requireSuperAdmin, (req: Request, res: Response) => {
   const hasUrl = !!process.env.SUPABASE_URL;
   const hasKey = !!(process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY);
 

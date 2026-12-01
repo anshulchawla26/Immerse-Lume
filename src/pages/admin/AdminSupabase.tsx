@@ -1,16 +1,17 @@
 import React, { useState, useEffect } from 'react';
-import { fetchSupabaseStatus } from '../../services/api';
-import { Database, ShieldCheck, Copy, Check, ExternalLink, Download } from 'lucide-react';
+import { fetchSupabaseStatus, fetchProducts } from '../../services/api';
+import { Database, ShieldCheck, Copy, Check, Download, AlertCircle } from 'lucide-react';
 
 export const AdminSupabase: React.FC = () => {
   const [status, setStatus] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     fetchSupabaseStatus()
       .then((data) => setStatus(data))
-      .catch((err) => console.error(err))
+      .catch((err: any) => setError(err?.message || 'Unable to load database hub configuration'))
       .finally(() => setLoading(false));
   }, []);
 
@@ -22,8 +23,21 @@ export const AdminSupabase: React.FC = () => {
     }
   };
 
-  const handleExportJson = () => {
-    window.open('/api/products?admin=true', '_blank');
+  const handleExportJson = async () => {
+    try {
+      const products = await fetchProducts(true);
+      const blob = new Blob([JSON.stringify(products, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `immerse-lume-catalogue-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to export catalogue JSON');
+    }
   };
 
   return (
@@ -36,6 +50,13 @@ export const AdminSupabase: React.FC = () => {
           Review relational database architecture, Row Level Security (RLS) schemas, and deployment credentials.
         </p>
       </div>
+
+      {error && (
+        <div className="p-3 bg-red-950/80 border border-red-800 text-red-200 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
 
       {/* Backend Status Card */}
       <div className="bg-[#242220] border border-[#33302C] p-6 space-y-4">

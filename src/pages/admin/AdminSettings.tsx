@@ -24,6 +24,7 @@ interface AdminSettingsProps {
   design: DesignSettings;
   adminUser?: AdminUser | null;
   onUserUpdate?: (updatedUser: AdminUser) => void;
+  onReauthRequired?: () => void;
   onRefresh: () => void;
 }
 
@@ -32,17 +33,19 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
   design,
   adminUser,
   onUserUpdate,
+  onReauthRequired,
   onRefresh
 }) => {
   const [activeTab, setActiveTab] = useState<'global' | 'design' | 'seo' | 'security'>('global');
+  const isSuperAdmin = adminUser?.role === 'super_admin';
   
   // Local state for forms
   const [globalForm, setGlobalForm] = useState<GlobalSettings>({ ...settings });
   const [designForm, setDesignForm] = useState<DesignSettings>({ ...design });
 
   // Admin Credentials form state
-  const [usernameInput, setUsernameInput] = useState(adminUser?.username || 'admin');
-  const [emailInput, setEmailInput] = useState(adminUser?.email || 'admin@immerselume.com');
+  const [usernameInput, setUsernameInput] = useState(adminUser?.username || '');
+  const [emailInput, setEmailInput] = useState(adminUser?.email || '');
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -141,16 +144,26 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
         newPassword: newPassword ? newPassword.trim() : undefined
       });
 
-      setSecuritySuccess('Admin credentials successfully updated! Your access is now secured.');
+      setSecuritySuccess(
+        res.reauthRequired
+          ? 'Credentials updated and all previous sessions revoked. Redirecting to sign in with your new credentials...'
+          : 'Admin credentials successfully updated! Your access is now secured.'
+      );
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
 
-      if (res.user && onUserUpdate) {
-        onUserUpdate(res.user);
+      if (res.reauthRequired) {
+        setTimeout(() => {
+          onReauthRequired?.();
+        }, 1200);
+      } else {
+        if (res.user && onUserUpdate) {
+          onUserUpdate(res.user);
+        }
+        onRefresh();
+        setTimeout(() => setSecuritySuccess(null), 5000);
       }
-      onRefresh();
-      setTimeout(() => setSecuritySuccess(null), 5000);
     } catch (err: any) {
       setSecurityError(err.message || 'Failed to update credentials. Check your current password.');
     } finally {
@@ -170,6 +183,15 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
           </p>
         </div>
       </div>
+
+      {!isSuperAdmin && (
+        <div className="p-3 bg-amber-950/70 border border-amber-800 text-amber-200 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>
+            You are signed in with the <strong>Editor</strong> role. Brand settings and administrator credential updates require <strong>Super Admin</strong> permissions.
+          </span>
+        </div>
+      )}
 
       {successMessage && (
         <div className="p-3 bg-emerald-950/80 border border-emerald-800 text-emerald-200 text-xs flex items-center gap-2">
@@ -626,11 +648,11 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                   <h3 className="font-serif text-lg font-medium text-white flex items-center gap-2">
                     <span>Active Administrator Profile</span>
                     <span className="px-2 py-0.5 text-[10px] uppercase font-mono tracking-wider bg-[#DFC27D]/20 text-[#DFC27D] border border-[#DFC27D]/40 rounded-full">
-                      Super Admin
+                      {isSuperAdmin ? 'Super Admin' : 'Editor'}
                     </span>
                   </h3>
                   <p className="text-xs text-[#8A7E72] font-light">
-                    Protected with 10-round bcrypt salted hashing & 7-day signed JWT authentication tokens.
+                    Verified server-side with active administrator registry & revocable session tokens.
                   </p>
                 </div>
               </div>
@@ -641,7 +663,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                 <User className="w-4 h-4 text-[#DFC27D] shrink-0" />
                 <div>
                   <span className="text-[10px] uppercase tracking-wider text-[#8A7E72] block">Current Username</span>
-                  <span className="font-mono text-white text-sm">{adminUser?.username || 'admin'}</span>
+                  <span className="font-mono text-white text-sm">{adminUser?.username || '—'}</span>
                 </div>
               </div>
 
@@ -649,7 +671,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                 <MailIcon className="w-4 h-4 text-[#DFC27D] shrink-0" />
                 <div>
                   <span className="text-[10px] uppercase tracking-wider text-[#8A7E72] block">Registered Email</span>
-                  <span className="font-mono text-white text-sm">{adminUser?.email || 'admin@immerselume.com'}</span>
+                  <span className="font-mono text-white text-sm">{adminUser?.email || '—'}</span>
                 </div>
               </div>
             </div>
@@ -696,25 +718,16 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                   <Lock className="w-3.5 h-3.5" />
                   <span>Current Password (Required for Authorization)</span>
                 </label>
-                <div className="flex items-center gap-2 text-[10px]">
-                  <span className="text-[#8A7E72]">Default initial: <code className="text-white font-mono">ImmerseLume2026!</code></span>
-                  <button
-                    type="button"
-                    onClick={() => setCurrentPassword('ImmerseLume2026!')}
-                    className="text-[#DFC27D] hover:underline cursor-pointer font-medium"
-                  >
-                    (Auto-fill Default)
-                  </button>
-                </div>
               </div>
               <div className="relative">
                 <input
                   type={showCurrentPass ? 'text' : 'password'}
                   required
+                  disabled={!isSuperAdmin}
                   value={currentPassword}
                   onChange={(e) => setCurrentPassword(e.target.value)}
-                  placeholder="Enter current password (e.g. ImmerseLume2026!)"
-                  className="w-full pl-3 pr-10 py-2.5 bg-[#242220] border border-[#33302C] text-xs text-white placeholder-[#5C5854] focus:outline-hidden focus:border-[#DFC27D]"
+                  placeholder="Enter your current password"
+                  className="w-full pl-3 pr-10 py-2.5 bg-[#242220] border border-[#33302C] text-xs text-white placeholder-[#5C5854] focus:outline-hidden focus:border-[#DFC27D] disabled:opacity-50"
                 />
                 <button
                   type="button"
@@ -726,7 +739,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                 </button>
               </div>
               <p className="text-[10px] text-[#8A7E72]">
-                If you have not changed your password yet, use the initial password <span className="text-[#EAE3D2] font-mono">ImmerseLume2026!</span> or <span className="text-[#EAE3D2] font-mono">immerse2026</span>.
+                Verify your active password before modifying credentials. Previous credentials and active sessions will be invalidated upon save.
               </p>
             </div>
 
@@ -741,15 +754,16 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                     type="text"
                     required
                     minLength={3}
+                    disabled={!isSuperAdmin}
                     value={usernameInput}
                     onChange={(e) => setUsernameInput(e.target.value)}
-                    placeholder="admin"
-                    className="w-full pl-9 pr-3 py-2.5 bg-[#1C1B1A] border border-[#33302C] text-xs text-white focus:outline-hidden focus:border-[#DFC27D]"
+                    placeholder="Enter username"
+                    className="w-full pl-9 pr-3 py-2.5 bg-[#1C1B1A] border border-[#33302C] text-xs text-white focus:outline-hidden focus:border-[#DFC27D] disabled:opacity-50"
                   />
                   <User className="w-4 h-4 text-[#8A7E72] absolute left-3 top-2.5" />
                 </div>
                 <span className="text-[10px] text-[#8A7E72] mt-1 block">
-                  You can use this username or your email to sign in.
+                  Display identifier for your administrator profile.
                 </span>
               </div>
 
@@ -761,15 +775,16 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
                   <input
                     type="email"
                     required
+                    disabled={!isSuperAdmin}
                     value={emailInput}
                     onChange={(e) => setEmailInput(e.target.value)}
-                    placeholder="admin@immerselume.com"
-                    className="w-full pl-9 pr-3 py-2.5 bg-[#1C1B1A] border border-[#33302C] text-xs text-white focus:outline-hidden focus:border-[#DFC27D]"
+                    placeholder="Enter administrator email"
+                    className="w-full pl-9 pr-3 py-2.5 bg-[#1C1B1A] border border-[#33302C] text-xs text-white focus:outline-hidden focus:border-[#DFC27D] disabled:opacity-50"
                   />
                   <MailIcon className="w-4 h-4 text-[#8A7E72] absolute left-3 top-2.5" />
                 </div>
                 <span className="text-[10px] text-[#8A7E72] mt-1 block">
-                  Receives security notifications and concierge notifications.
+                  Used to authenticate into the executive portal.
                 </span>
               </div>
             </div>
@@ -864,7 +879,7 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
 
               <button
                 type="submit"
-                disabled={savingSecurity}
+                disabled={savingSecurity || !isSuperAdmin}
                 className="px-6 py-2.5 bg-[#DFC27D] hover:bg-[#C29B38] text-[#1C1B1A] text-xs uppercase tracking-wider font-semibold transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50"
               >
                 <KeyRound className="w-4 h-4" />

@@ -32,7 +32,14 @@ class RootErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundar
 
   handleReset = () => {
     try {
-      localStorage.removeItem('immerse_lume_admin_token');
+      [
+        'immerse_lume_admin_token',
+        'immerse_lume_admin_user',
+        'immerse_lume_admin_custom_password',
+        'immerse_lume_admin_custom_username',
+        'immerse_lume_admin_custom_email',
+        'immerse_lume_enquiries'
+      ].forEach((k) => localStorage.removeItem(k));
     } catch (e) {}
     window.location.href = '/';
   };

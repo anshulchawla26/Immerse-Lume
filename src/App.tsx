@@ -19,6 +19,8 @@ import {
   fetchMedia,
   fetchEnquiries,
   fetchCurrentUser,
+  logoutUser,
+  setAuthFailureHandler,
   removeAuthToken
 } from './services/api';
 import {
@@ -119,6 +121,14 @@ export default function App() {
   useEffect(() => {
     let isMounted = true;
 
+    setAuthFailureHandler(() => {
+      if (isMounted) {
+        setAdminUser(null);
+        setEnquiries([]);
+        setMedia(INITIAL_MEDIA);
+      }
+    });
+
     async function init() {
       try {
         const user = await fetchCurrentUser();
@@ -175,11 +185,16 @@ export default function App() {
 
     return () => {
       isMounted = false;
+      setAuthFailureHandler(null);
       window.removeEventListener('popstate', handlePopState);
     };
   }, []);
 
   const handleNavigate = (path: string) => {
+    const leavingAdmin = currentPath.startsWith('/admin') && !path.startsWith('/admin');
+    if (leavingAdmin) {
+      loadData(false);
+    }
     if (path.includes('?category=')) {
       const [base, query] = path.split('?category=');
       const cat = decodeURIComponent(query);
@@ -217,11 +232,21 @@ export default function App() {
     setEnquiryModalOpen(true);
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await logoutUser();
+    setAdminUser(null);
+    setEnquiries([]);
+    setMedia(INITIAL_MEDIA);
+    setCurrentPath('/');
+    window.history.pushState({}, '', '/');
+    await loadData(false);
+  };
+
+  const handleReauthRequired = () => {
     removeAuthToken();
     setAdminUser(null);
-    setCurrentPath('/');
-    loadData(false);
+    setEnquiries([]);
+    setMedia(INITIAL_MEDIA);
   };
 
   // ---------------- ADMIN PANEL ROUTE ----------------
@@ -303,6 +328,7 @@ export default function App() {
             design={design}
             adminUser={adminUser}
             onUserUpdate={(updatedUser) => setAdminUser(updatedUser)}
+            onReauthRequired={handleReauthRequired}
             onRefresh={() => loadData(true)}
           />
         )}
