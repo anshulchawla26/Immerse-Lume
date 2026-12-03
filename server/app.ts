@@ -1,5 +1,6 @@
 import express, { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
+import dns from 'dns';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -7,33 +8,108 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { createClient } from '@supabase/supabase-js';
 
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const JWT_SECRET = process.env.JWT_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+
+function normalizeSupabaseUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^['"]+|['"]+$/g, '');
+  if (!cleaned || /^(MY_SUPABASE_URL|your-project\.supabase\.co|placeholder)$/i.test(cleaned)) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeSecretEnv(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^['"]+|['"]+$/g, '');
+  if (!cleaned || /^(MY_SUPABASE_KEY|MY_SUPABASE_SERVICE_ROLE_KEY|placeholder)$/i.test(cleaned)) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+function createTimedSupabaseFetch(timeoutMs = 3500): typeof fetch {
+  return (input: RequestInfo | URL, init?: RequestInit) => {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = init?.signal && typeof (AbortSignal as any).any === 'function'
+      ? (AbortSignal as any).any([init.signal, timeoutSignal])
+      : init?.signal || timeoutSignal;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Supabase request TimeoutError after ${timeoutMs}ms`));
+      }, timeoutMs + 250);
+    });
+
+    return Promise.race([
+      fetch(input, { ...init, signal }),
+      timeoutPromise
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  };
+}
+
+let supaPublicReadBackoffUntil = 0;
+let loggedSupaPublicFallback = false;
+
+function isNetworkErrorMessage(msg?: string): boolean {
+  if (!msg) return false;
+  return /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|TimeoutError|abort/i.test(msg);
+}
+
+function noteSupabasePublicReadIssue(reason?: string) {
+  supaPublicReadBackoffUntil = Date.now() + 30_000;
+  if (!loggedSupaPublicFallback) {
+    loggedSupaPublicFallback = true;
+    console.info(`[Catalog] Supabase currently unreachable (${reason || 'network unavailable'}); serving built-in catalog for public reads.`);
+  }
+}
+
+function getSupabaseForPublicRead(includeUnpublished: boolean) {
+  if (!includeUnpublished && Date.now() < supaPublicReadBackoffUntil) {
+    return null;
+  }
+  return getSupabase();
+}
 
 export function isProductionEnv(): boolean {
   return Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production');
 }
 
 export function isSupabaseConfigured(): boolean {
-  const url = process.env.SUPABASE_URL?.trim();
-  const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY)?.trim();
+  const url = normalizeSupabaseUrl(process.env.SUPABASE_URL);
+  const key = normalizeSecretEnv(process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY);
   return Boolean(url && key);
 }
 
 // Supabase Server-Side Client Factory (Service Role Key is NEVER exposed to the frontend)
 export function getSupabase() {
-  const supabaseUrl = process.env.SUPABASE_URL ? process.env.SUPABASE_URL.trim() : undefined;
-  const supabaseServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY)
-    ? (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY)!.trim()
-    : undefined;
+  const supabaseUrl = normalizeSupabaseUrl(process.env.SUPABASE_URL);
+  const supabaseServiceKey = normalizeSecretEnv(process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY);
 
   if (supabaseUrl && supabaseServiceKey) {
     return createClient(supabaseUrl, supabaseServiceKey, {
       auth: {
         autoRefreshToken: false,
         persistSession: false
+      },
+      global: {
+        fetch: createTimedSupabaseFetch(4000)
       }
     });
   }
@@ -42,16 +118,17 @@ export function getSupabase() {
 
 // Isolated ephemeral auth client for password verification (never mutates main service_role client)
 function createEphemeralAuthClient() {
-  const supabaseUrl = process.env.SUPABASE_URL ? process.env.SUPABASE_URL.trim() : undefined;
-  const supabaseKey = (process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY)
-    ? (process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY)!.trim()
-    : undefined;
+  const supabaseUrl = normalizeSupabaseUrl(process.env.SUPABASE_URL);
+  const supabaseKey = normalizeSecretEnv(process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY);
 
   if (supabaseUrl && supabaseKey) {
     return createClient(supabaseUrl, supabaseKey, {
       auth: {
         autoRefreshToken: false,
         persistSession: false
+      },
+      global: {
+        fetch: createTimedSupabaseFetch(5000)
       }
     });
   }
@@ -806,6 +883,9 @@ async function verifyTokenIdentity(token: string): Promise<
     try {
       const { data: authData, error: authErr } = await supa.auth.getUser(token);
       if (authErr || !authData?.user) {
+        if (isNetworkErrorMessage(authErr?.message)) {
+          return { ok: false, status: 503, error: 'Authentication service temporarily unreachable' };
+        }
         return { ok: false, status: 401, error: 'Invalid, expired, or revoked authentication token' };
       }
 
@@ -1045,6 +1125,11 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       });
 
       if (authError || !authData?.user || !authData?.session) {
+        if (isNetworkErrorMessage(authError?.message)) {
+          return res.status(503).json({
+            error: 'Unable to reach Supabase authentication service. Check that SUPABASE_URL is active and reachable.'
+          });
+        }
         return res.status(401).json({ error: 'Invalid email or password' });
       }
 
@@ -1539,7 +1624,7 @@ async function ensureAdminForDrafts(req: Request, res: Response): Promise<boolea
 app.get('/api/products', async (req: Request, res: Response) => {
   if (!(await ensureAdminForDrafts(req, res))) return;
   const includeUnpublished = req.query.admin === 'true';
-  const supa = getSupabase();
+  const supa = getSupabaseForPublicRead(includeUnpublished);
 
   if (supa) {
     try {
@@ -1551,6 +1636,8 @@ app.get('/api/products', async (req: Request, res: Response) => {
 
       const { data, error } = await query;
       if (!error && data) {
+        supaPublicReadBackoffUntil = 0;
+        loggedSupaPublicFallback = false;
         if (data.length === 0 && db.products && db.products.length > 0) {
           try {
             const rowsToInsert = db.products.map(mapProductToDb);
@@ -1558,17 +1645,15 @@ app.get('/api/products', async (req: Request, res: Response) => {
             if (!insertErr && inserted && inserted.length > 0) {
               return res.json(inserted.map(mapProductFromDb));
             }
-          } catch (seedErr) {
-            console.warn('Auto-seed products error:', seedErr);
-          }
+          } catch {}
         } else {
           return res.json(data.map(mapProductFromDb));
         }
       } else if (error) {
-        console.warn('Supabase products fetch failed:', error.message);
+        noteSupabasePublicReadIssue(error.message);
       }
-    } catch (err) {
-      console.warn('Supabase query error on /api/products:', err);
+    } catch (err: any) {
+      noteSupabasePublicReadIssue(err?.message);
     }
   }
 
@@ -1590,7 +1675,7 @@ app.get('/api/products/:slugOrId', async (req: Request, res: Response) => {
     isAdminViewer = v.ok;
   }
 
-  const supa = getSupabase();
+  const supa = getSupabaseForPublicRead(isAdminViewer);
 
   if (supa) {
     try {
@@ -1598,6 +1683,8 @@ app.get('/api/products/:slugOrId', async (req: Request, res: Response) => {
       const bySlug = await supa.from('products').select('*').eq('slug', slugOrId).maybeSingle();
       if (!bySlug.error && bySlug.data) {
         found = bySlug.data;
+      } else if (bySlug.error && isNetworkErrorMessage(bySlug.error.message)) {
+        noteSupabasePublicReadIssue(bySlug.error.message);
       } else {
         const byId = await supa.from('products').select('*').eq('id', slugOrId).maybeSingle();
         if (!byId.error && byId.data) {
@@ -1612,8 +1699,8 @@ app.get('/api/products/:slugOrId', async (req: Request, res: Response) => {
         }
         return res.json(mapped);
       }
-    } catch (err) {
-      console.warn('Supabase error on get /api/products/:slugOrId:', err);
+    } catch (err: any) {
+      noteSupabasePublicReadIssue(err?.message);
     }
   }
 
@@ -1791,7 +1878,7 @@ app.post('/api/products/:id/duplicate', authenticateAdmin, async (req: Request, 
 app.get('/api/collections', async (req: Request, res: Response) => {
   if (!(await ensureAdminForDrafts(req, res))) return;
   const includeUnpublished = req.query.admin === 'true';
-  const supa = getSupabase();
+  const supa = getSupabaseForPublicRead(includeUnpublished);
 
   if (supa) {
     try {
@@ -1803,6 +1890,8 @@ app.get('/api/collections', async (req: Request, res: Response) => {
 
       const { data, error } = await query;
       if (!error && data) {
+        supaPublicReadBackoffUntil = 0;
+        loggedSupaPublicFallback = false;
         if (data.length === 0 && db.collections && db.collections.length > 0) {
           try {
             const rows = db.collections.map(mapCollectionToDb);
@@ -1810,15 +1899,15 @@ app.get('/api/collections', async (req: Request, res: Response) => {
             if (!insertErr && inserted && inserted.length > 0) {
               return res.json(inserted.map(mapCollectionFromDb));
             }
-          } catch (seedErr) {
-            console.warn('Auto-seed collections error:', seedErr);
-          }
+          } catch {}
         } else {
           return res.json(data.map(mapCollectionFromDb));
         }
+      } else if (error) {
+        noteSupabasePublicReadIssue(error.message);
       }
-    } catch (err) {
-      console.warn('Supabase collections query error:', err);
+    } catch (err: any) {
+      noteSupabasePublicReadIssue(err?.message);
     }
   }
 
@@ -1936,7 +2025,7 @@ app.delete('/api/collections/:id', authenticateAdmin, requireSuperAdmin, async (
 app.get('/api/fragrances', async (req: Request, res: Response) => {
   if (!(await ensureAdminForDrafts(req, res))) return;
   const includeUnpublished = req.query.admin === 'true';
-  const supa = getSupabase();
+  const supa = getSupabaseForPublicRead(includeUnpublished);
 
   if (supa) {
     try {
@@ -1946,6 +2035,8 @@ app.get('/api/fragrances', async (req: Request, res: Response) => {
       }
       const { data, error } = await query;
       if (!error && data) {
+        supaPublicReadBackoffUntil = 0;
+        loggedSupaPublicFallback = false;
         if (data.length === 0 && db.fragrances && db.fragrances.length > 0) {
           try {
             const rows = db.fragrances.map(mapFragranceToDb);
@@ -1953,15 +2044,15 @@ app.get('/api/fragrances', async (req: Request, res: Response) => {
             if (!insertErr && inserted && inserted.length > 0) {
               return res.json(inserted.map(mapFragranceFromDb));
             }
-          } catch (seedErr) {
-            console.warn('Auto-seed fragrances error:', seedErr);
-          }
+          } catch {}
         } else {
           return res.json(data.map(mapFragranceFromDb));
         }
+      } else if (error) {
+        noteSupabasePublicReadIssue(error.message);
       }
-    } catch (err) {
-      console.warn('Supabase fragrances fetch error:', err);
+    } catch (err: any) {
+      noteSupabasePublicReadIssue(err?.message);
     }
   }
 
@@ -2083,7 +2174,7 @@ app.get('/api/sections', async (req: Request, res: Response) => {
     return res.status(403).json({ error: 'Forbidden' });
   }
   const includeHidden = req.query.admin === 'true';
-  const supa = getSupabase();
+  const supa = getSupabaseForPublicRead(includeHidden);
 
   if (supa) {
     try {
@@ -2095,6 +2186,8 @@ app.get('/api/sections', async (req: Request, res: Response) => {
 
       const { data, error } = await query;
       if (!error && data) {
+        supaPublicReadBackoffUntil = 0;
+        loggedSupaPublicFallback = false;
         if (data.length === 0 && db.sections) {
           const defaultSections = db.sections.filter((s: any) => s.page === page);
           if (defaultSections.length > 0) {
@@ -2104,16 +2197,16 @@ app.get('/api/sections', async (req: Request, res: Response) => {
               if (inserted && inserted.length > 0) {
                 return res.json(inserted.map(mapSectionFromDb));
               }
-            } catch (seedErr) {
-              console.warn('Auto-seed sections error:', seedErr);
-            }
+            } catch {}
           }
         } else {
           return res.json(data.map(mapSectionFromDb));
         }
+      } else if (error) {
+        noteSupabasePublicReadIssue(error.message);
       }
-    } catch (err) {
-      console.warn('Supabase sections fetch error:', err);
+    } catch (err: any) {
+      noteSupabasePublicReadIssue(err?.message);
     }
   }
 
@@ -2253,17 +2346,21 @@ app.delete('/api/sections/:id', authenticateAdmin, requireSuperAdmin, async (req
 
 // ---------------- SETTINGS & DESIGN ENDPOINTS ----------------
 app.get('/api/settings', async (req: Request, res: Response) => {
-  const supa = getSupabase();
+  const supa = getSupabaseForPublicRead(false);
   if (supa) {
     try {
-      const { data } = await supa
+      const { data, error } = await supa
         .from('page_sections')
         .select('*')
         .eq('page', 'settings')
         .eq('section_key', 'brand_settings')
         .maybeSingle();
 
-      if (data && data.content) {
+      if (error) {
+        noteSupabasePublicReadIssue(error.message);
+      } else if (data && data.content) {
+        supaPublicReadBackoffUntil = 0;
+        loggedSupaPublicFallback = false;
         try {
           const parsed = JSON.parse(data.content);
           return res.json({
@@ -2272,8 +2369,8 @@ app.get('/api/settings', async (req: Request, res: Response) => {
           });
         } catch (e) {}
       }
-    } catch (err) {
-      console.warn('Supabase settings query error:', err);
+    } catch (err: any) {
+      noteSupabasePublicReadIssue(err?.message);
     }
   }
 

@@ -4,27 +4,43 @@
     {
       "id": "prod_1",
       "slug": "atelier-jar-screw-jar",
-      "name": "Atelier Jar — Gold Edition",
+      "name": "Atelier Jar — Screw Jar",
       "category": "Glass Candles",
       "subCategory": "Classic Glass Vessels",
-      "shortDescription": "Updated by editor",
-      "fullDescription": "Initial full desc",
+      "shortDescription": "Hand-poured natural soy wax housed in a luxurious glass jar with an elegant screw lid.",
+      "fullDescription": "The Atelier Jar is the quintessential expression of Immerse Lume craftsmanship. Poured by hand with pure soy wax and blended with botanical fragrance oils, this 210g candle provides an even, clean burn for up to 40 hours. The tactile screw lid preserves fragrance intensity between uses and doubles as a heat-resistant pedestal.",
       "images": [
-        "https://cdn.example.com/atelier-gold-edition.jpg"
+        "/assets/images/product_atelier_screw_jar_1793372739090.jpg",
+        "/assets/images/hero_luxury_candle_interior_1793372721571.jpg"
       ],
       "fragrances": [
-        "Crimson Canopy"
+        "Crimson Canopy",
+        "Petals in the Hearth",
+        "White Garland",
+        "Orchid Pod"
       ],
       "colours": [
-        "Red"
+        "Red",
+        "Green",
+        "Light Blue",
+        "Pink",
+        "Purple",
+        "Yellow Orange"
       ],
       "weight": "210 g",
-      "vessel": "Glass jar",
+      "vessel": "Glass jar with screw lid",
       "wicks": 1,
+      "burnTime": "Approximately 40 hours",
       "usage": "Indoor use",
       "countryOfOrigin": "India",
       "waxType": "Natural soy wax",
-      "careInstructions": [],
+      "dimensions": "Standard Atelier format",
+      "careInstructions": [
+        "Trim cotton wick to 5mm before every lighting.",
+        "Allow the wax pool to reach the glass edge on the first burn (approx 2-3 hours).",
+        "Do not burn continuously for longer than 4 hours.",
+        "Place on a stable, heat-resistant surface away from drafts."
+      ],
       "featured": true,
       "published": true,
       "order": 1
