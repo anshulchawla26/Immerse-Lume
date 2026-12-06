@@ -1,13 +1,18 @@
 import React, { useState, useEffect } from 'react';
 import { loginUser, fetchSetupStatus, setupInitialAdmin, SetupStatusResponse } from '../../services/api';
-import { Lock, Mail, User, AlertCircle, ArrowLeft, KeyRound, ShieldCheck } from 'lucide-react';
+import { Lock, Mail, User, AlertCircle, ArrowLeft, KeyRound, ShieldCheck, CheckCircle2 } from 'lucide-react';
 
 interface AdminLoginProps {
   onLoginSuccess: (user: any) => void;
   onBackToWebsite: () => void;
+  initialNotice?: string | null;
 }
 
-export const AdminLogin: React.FC<AdminLoginProps> = ({ onLoginSuccess, onBackToWebsite }) => {
+export const AdminLogin: React.FC<AdminLoginProps> = ({
+  onLoginSuccess,
+  onBackToWebsite,
+  initialNotice
+}) => {
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
 
@@ -112,6 +117,13 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({ onLoginSuccess, onBackTo
             <span>
               Server authentication requires Supabase environment variables (`SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`) to be configured in production.
             </span>
+          </div>
+        )}
+
+        {initialNotice && !error && (
+          <div className="p-3 bg-emerald-950/80 border border-emerald-800 text-emerald-200 text-xs flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+            <span>{initialNotice}</span>
           </div>
         )}
 

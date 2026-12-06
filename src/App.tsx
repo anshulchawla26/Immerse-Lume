@@ -50,6 +50,7 @@ import { ContactPage } from './pages/ContactPage';
 
 // Admin Components
 import { AdminLogin } from './pages/admin/AdminLogin';
+import { AdminResetPassword } from './pages/admin/AdminResetPassword';
 import { AdminLayout } from './pages/admin/AdminLayout';
 import { AdminDashboard } from './pages/admin/AdminDashboard';
 import { AdminProducts } from './pages/admin/AdminProducts';
@@ -60,11 +61,21 @@ import { AdminMediaLibrary } from './pages/admin/AdminMediaLibrary';
 import { AdminSettings } from './pages/admin/AdminSettings';
 import { AdminEnquiries } from './pages/admin/AdminEnquiries';
 import { AdminSupabase } from './pages/admin/AdminSupabase';
+import {
+  RecoveryCallbackParams,
+  extractAndScrubRecoveryParams,
+  isPasswordResetPath
+} from './services/supabaseRecovery';
 
 export default function App() {
+  // Detect and immediately scrub any Supabase password recovery tokens before first render
+  const [recoveryParams, setRecoveryParams] = useState<RecoveryCallbackParams | null>(() =>
+    extractAndScrubRecoveryParams()
+  );
   const [currentPath, setCurrentPath] = useState<string>(() => {
     return window.location.pathname || '/';
   });
+  const [adminLoginNotice, setAdminLoginNotice] = useState<string | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
   const [currentAdminTab, setCurrentAdminTab] = useState<string>('dashboard');
 
@@ -151,7 +162,7 @@ export default function App() {
       if (catParam) {
         setCategoryFilter(decodeURIComponent(catParam));
       }
-      if (window.location.hash) {
+      if (window.location.hash && !window.location.hash.includes('=')) {
         const hashId = window.location.hash.substring(1);
         setTimeout(() => {
           const el = document.getElementById(hashId);
@@ -162,8 +173,24 @@ export default function App() {
       // Ignore URL parsing errors
     }
 
+    // Handle same-tab navigation to a Supabase password recovery hash URL
+    const handleHashChange = () => {
+      const detected = extractAndScrubRecoveryParams();
+      if (detected) {
+        setRecoveryParams(detected);
+        setCurrentPath('/reset-password');
+      }
+    };
+
     // Listen to popstate
     const handlePopState = () => {
+      const detected = extractAndScrubRecoveryParams();
+      if (detected) {
+        setRecoveryParams(detected);
+        setCurrentPath('/reset-password');
+        return;
+      }
+      setRecoveryParams(null);
       const path = window.location.pathname || '/';
       const searchParams = new URLSearchParams(window.location.search);
       const catParam = searchParams.get('category');
@@ -173,7 +200,7 @@ export default function App() {
         setCategoryFilter('All');
       }
       setCurrentPath(path);
-      if (window.location.hash) {
+      if (window.location.hash && !window.location.hash.includes('=')) {
         const hashId = window.location.hash.substring(1);
         setTimeout(() => {
           const el = document.getElementById(hashId);
@@ -181,11 +208,13 @@ export default function App() {
         }, 100);
       }
     };
+    window.addEventListener('hashchange', handleHashChange);
     window.addEventListener('popstate', handlePopState);
 
     return () => {
       isMounted = false;
       setAuthFailureHandler(null);
+      window.removeEventListener('hashchange', handleHashChange);
       window.removeEventListener('popstate', handlePopState);
     };
   }, []);
@@ -249,16 +278,52 @@ export default function App() {
     setMedia(INITIAL_MEDIA);
   };
 
+  // ---------------- PASSWORD RECOVERY ROUTE ----------------
+  if (recoveryParams !== null || isPasswordResetPath(currentPath)) {
+    return (
+      <AdminResetPassword
+        recoveryParams={recoveryParams || { kind: 'empty' }}
+        onSuccessRedirectToAdmin={() => {
+          removeAuthToken();
+          setAdminUser(null);
+          setEnquiries([]);
+          setMedia(INITIAL_MEDIA);
+          setRecoveryParams(null);
+          setAdminLoginNotice('Your password has been updated. Please sign in with your new password.');
+          window.history.replaceState({}, '', '/admin');
+          setCurrentPath('/admin');
+        }}
+        onGoToAdmin={() => {
+          setRecoveryParams(null);
+          setAdminLoginNotice(null);
+          window.history.pushState({}, '', '/admin');
+          setCurrentPath('/admin');
+        }}
+        onBackToWebsite={() => {
+          setRecoveryParams(null);
+          setAdminLoginNotice(null);
+          handleNavigate('/');
+          loadData(false);
+        }}
+      />
+    );
+  }
+
   // ---------------- ADMIN PANEL ROUTE ----------------
   if (currentPath.startsWith('/admin')) {
     if (!adminUser) {
       return (
         <AdminLogin
+          initialNotice={adminLoginNotice}
           onLoginSuccess={(user) => {
+            setAdminLoginNotice(null);
             setAdminUser(user);
             loadData(true);
           }}
-          onBackToWebsite={() => handleNavigate('/')}
+          onBackToWebsite={() => {
+            setAdminLoginNotice(null);
+            handleNavigate('/');
+          }}
         />
       );
     }

@@ -87,6 +87,140 @@ function getSupabaseForPublicRead(includeUnpublished: boolean) {
   return getSupabase();
 }
 
+function isSafePublicAnonKey(candidate?: string, serviceRoleKey?: string): boolean {
+  if (!candidate) return false;
+  if (serviceRoleKey && candidate === serviceRoleKey) return false;
+  if (candidate.startsWith('sb_secret_')) return false;
+  if (candidate.startsWith('sb_publishable_')) return true;
+
+  const parts = candidate.split('.');
+  if (parts.length === 3) {
+    try {
+      const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+      const payload = JSON.parse(payloadJson);
+      return Boolean(payload && typeof payload === 'object' && payload.role === 'anon');
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function getSafePublicSupabaseConfig() {
+  const supabaseUrl = normalizeSupabaseUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL);
+  const serviceRoleKey = normalizeSecretEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  const candidates = [
+    normalizeSecretEnv(process.env.SUPABASE_ANON_KEY),
+    normalizeSecretEnv(process.env.VITE_SUPABASE_ANON_KEY),
+    normalizeSecretEnv(process.env.SUPABASE_KEY)
+  ];
+  const safeAnonKey = candidates.find((k) => isSafePublicAnonKey(k, serviceRoleKey)) || null;
+  const configured = isSupabaseConfigured();
+  return {
+    configured,
+    supabaseUrl: configured && supabaseUrl ? supabaseUrl : null,
+    supabaseAnonKey: configured && supabaseUrl ? safeAnonKey : null,
+    useServerRecovery: Boolean(configured && supabaseUrl && !safeAnonKey)
+  };
+}
+
+function maskEmailAddress(email?: string | null): string | undefined {
+  if (!email || !email.includes('@')) return undefined;
+  const [local, domain] = email.split('@');
+  if (!local || !domain) return undefined;
+  const visible = local.length <= 2 ? local[0] : local.slice(0, 2);
+  return `${visible}***@${domain}`;
+}
+
+function validateRecoveryPassword(password: unknown): string | null {
+  if (typeof password !== 'string' || password.length === 0) {
+    return 'A new password is required.';
+  }
+  if (password.length < 8) {
+    return 'Password must be at least 8 characters long.';
+  }
+  if (password.length > 128) {
+    return 'Password must be 128 characters or fewer.';
+  }
+  if (!/[A-Z]/.test(password)) {
+    return 'Password must include at least one uppercase letter.';
+  }
+  if (!/[a-z]/.test(password)) {
+    return 'Password must include at least one lowercase letter.';
+  }
+  if (!/[0-9]/.test(password)) {
+    return 'Password must include at least one number.';
+  }
+  return null;
+}
+
+function isPlainPasswordSessionToken(token: string): boolean {
+  try {
+    const decoded = jwt.decode(token);
+    if (!decoded || typeof decoded !== 'object') return false;
+    const amr = (decoded as any).amr;
+    if (!Array.isArray(amr) || amr.length === 0) return false;
+    const methods = amr
+      .map((entry: any) => (typeof entry === 'string' ? entry : entry?.method))
+      .filter((m: any): m is string => typeof m === 'string')
+      .map((m: string) => m.toLowerCase());
+    if (methods.includes('recovery') || methods.includes('otp') || methods.includes('magiclink')) {
+      return false;
+    }
+    return methods.includes('password');
+  } catch {
+    return false;
+  }
+}
+
+function mapServerRecoveryError(rawMessage?: string): { status: number; message: string } {
+  const lower = String(rawMessage || '').toLowerCase();
+  if (isNetworkErrorMessage(rawMessage)) {
+    return {
+      status: 503,
+      message: 'Unable to reach Supabase authentication service. Please check your connection and try again.'
+    };
+  }
+  if (lower.includes('same_password') || lower.includes('different from the old password')) {
+    return {
+      status: 400,
+      message: 'Your new password must be different from your current password.'
+    };
+  }
+  if (lower.includes('weak_password') || lower.includes('password should be')) {
+    return {
+      status: 400,
+      message: 'Please choose a stronger password that meets all security requirements.'
+    };
+  }
+  if (
+    lower.includes('otp_expired') ||
+    lower.includes('expired') ||
+    lower.includes('flow_state_expired')
+  ) {
+    return {
+      status: 401,
+      message: 'This password recovery link has expired or has already been used. Please request a new recovery link.'
+    };
+  }
+  if (
+    lower.includes('session_not_found') ||
+    lower.includes('session from session_id') ||
+    lower.includes('refresh_token_not_found') ||
+    lower.includes('already used') ||
+    lower.includes('revoked')
+  ) {
+    return {
+      status: 401,
+      message: 'This password recovery link has already been used or is no longer valid. Please request a new recovery link.'
+    };
+  }
+  return {
+    status: 401,
+    message: 'This password recovery link is invalid or has expired. Please request a new recovery link.'
+  };
+}
+
 export function isProductionEnv(): boolean {
   return Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production');
 }
@@ -1421,6 +1555,281 @@ async function handleChangeCredentials(req: Request, res: Response) {
 
 app.post('/api/auth/change-credentials', authenticateAdmin, requireSuperAdmin, handleChangeCredentials);
 app.post('/api/auth/change-password', authenticateAdmin, requireSuperAdmin, handleChangeCredentials);
+
+// Safe public Supabase configuration for client-side password recovery (NEVER exposes service_role or secret keys)
+app.get('/api/auth/public-config', (_req: Request, res: Response) => {
+  return res.json(getSafePublicSupabaseConfig());
+});
+
+// Server-side Supabase recovery verification fallback (used when only service_role key is configured or access_token-only link)
+app.post('/api/auth/recovery/verify', async (req: Request, res: Response) => {
+  const supa = getSupabase();
+  if (!supa) {
+    return res.status(503).json({
+      error: 'Password recovery is unavailable because Supabase is not configured on the server.'
+    });
+  }
+
+  const body = req.body || {};
+  const accessToken = typeof body.accessToken === 'string' ? body.accessToken.trim() : '';
+  const refreshToken = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
+  const tokenHash = typeof body.tokenHash === 'string' ? body.tokenHash.trim() : '';
+
+  if (accessToken.length > 8192 || refreshToken.length > 4096 || tokenHash.length > 4096) {
+    return res.status(400).json({ error: 'Invalid recovery parameter format.' });
+  }
+
+  if (!accessToken && !tokenHash) {
+    return res.status(400).json({
+      error: 'Recovery authentication parameters are missing. Please open the full link from your recovery email.'
+    });
+  }
+
+  try {
+    let resolvedAccessToken = accessToken;
+    let resolvedRefreshToken = refreshToken;
+    let verifiedUser: any = null;
+
+    if (tokenHash) {
+      const authClient = createEphemeralAuthClient();
+      if (!authClient) {
+        return res.status(503).json({ error: 'Authentication client unavailable.' });
+      }
+      const { data: otpData, error: otpErr } = await authClient.auth.verifyOtp({
+        token_hash: tokenHash,
+        type: 'recovery'
+      });
+      if (otpErr || !otpData?.user || !otpData?.session?.access_token) {
+        const mapped = mapServerRecoveryError(otpErr?.message);
+        return res.status(mapped.status).json({ error: mapped.message });
+      }
+      verifiedUser = otpData.user;
+      resolvedAccessToken = otpData.session.access_token;
+      resolvedRefreshToken = otpData.session.refresh_token || '';
+    } else {
+      if (revokedTokens.has(resolvedAccessToken)) {
+        return res.status(401).json({
+          error: 'This password recovery link has already been used or revoked. Please request a new recovery link.'
+        });
+      }
+
+      if (isPlainPasswordSessionToken(resolvedAccessToken)) {
+        return res.status(403).json({
+          error: 'Invalid token type. A password recovery link is required.'
+        });
+      }
+
+      const { data: userData, error: userErr } = await supa.auth.getUser(resolvedAccessToken);
+      if (userErr || !userData?.user) {
+        const mapped = mapServerRecoveryError(userErr?.message);
+        return res.status(mapped.status).json({ error: mapped.message });
+      }
+      verifiedUser = userData.user;
+    }
+
+    const claims = decodeJwtClaimsUnsafe(resolvedAccessToken);
+    const appMeta = verifiedUser.app_metadata || {};
+
+    if (claims.session_id) {
+      if (
+        revokedSessionIds.has(claims.session_id) ||
+        (Array.isArray(appMeta.revoked_session_ids) && appMeta.revoked_session_ids.includes(claims.session_id))
+      ) {
+        return res.status(401).json({
+          error: 'This password recovery link has already been used. Please request a new recovery link.'
+        });
+      }
+    }
+
+    if (
+      typeof appMeta.tokens_valid_after_sec === 'number' &&
+      typeof claims.iat === 'number' &&
+      claims.iat < appMeta.tokens_valid_after_sec
+    ) {
+      return res.status(401).json({
+        error: 'This password recovery link is no longer valid because credentials were already updated.'
+      });
+    }
+
+    // If registered in admin_users and explicitly disabled, block reset cleanly
+    const { data: adminRecord } = await supa
+      .from('admin_users')
+      .select('id, is_active')
+      .eq('id', verifiedUser.id)
+      .maybeSingle();
+
+    if (adminRecord && adminRecord.is_active === false) {
+      return res.status(403).json({
+        error: 'This administrator account has been deactivated. Contact your super administrator.'
+      });
+    }
+
+    return res.json({
+      valid: true,
+      maskedEmail: maskEmailAddress(verifiedUser.email),
+      // Only return freshly minted session tokens when exchanged from single-use tokenHash
+      ...(tokenHash
+        ? {
+            sessionAccessToken: resolvedAccessToken,
+            sessionRefreshToken: resolvedRefreshToken || undefined
+          }
+        : {})
+    });
+  } catch (err: any) {
+    const mapped = mapServerRecoveryError(err?.message);
+    return res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
+// Server-side Supabase recovery password update fallback (never logs tokens or passwords)
+app.post('/api/auth/recovery/update-password', async (req: Request, res: Response) => {
+  const supa = getSupabase();
+  if (!supa) {
+    return res.status(503).json({
+      error: 'Password recovery is unavailable because Supabase is not configured on the server.'
+    });
+  }
+
+  const body = req.body || {};
+  const accessToken = typeof body.accessToken === 'string' ? body.accessToken.trim() : '';
+  const refreshToken = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
+  const newPassword = body.newPassword;
+
+  if (!accessToken || accessToken.length > 8192 || refreshToken.length > 4096) {
+    return res.status(400).json({ error: 'A valid password recovery session is required.' });
+  }
+
+  const passwordErr = validateRecoveryPassword(newPassword);
+  if (passwordErr) {
+    return res.status(400).json({ error: passwordErr });
+  }
+
+  if (revokedTokens.has(accessToken)) {
+    return res.status(401).json({
+      error: 'This password recovery link has already been used. Please request a new recovery link.'
+    });
+  }
+
+  if (isPlainPasswordSessionToken(accessToken)) {
+    return res.status(403).json({
+      error: 'Invalid token type. A password recovery link is required.'
+    });
+  }
+
+  try {
+    const { data: userData, error: userErr } = await supa.auth.getUser(accessToken);
+    if (userErr || !userData?.user) {
+      const mapped = mapServerRecoveryError(userErr?.message);
+      return res.status(mapped.status).json({ error: mapped.message });
+    }
+
+    const user = userData.user;
+    const claims = decodeJwtClaimsUnsafe(accessToken);
+    const appMeta = user.app_metadata || {};
+
+    if (claims.session_id) {
+      if (
+        revokedSessionIds.has(claims.session_id) ||
+        (Array.isArray(appMeta.revoked_session_ids) && appMeta.revoked_session_ids.includes(claims.session_id))
+      ) {
+        return res.status(401).json({
+          error: 'This password recovery link has already been used. Please request a new recovery link.'
+        });
+      }
+    }
+
+    if (
+      typeof appMeta.tokens_valid_after_sec === 'number' &&
+      typeof claims.iat === 'number' &&
+      claims.iat < appMeta.tokens_valid_after_sec
+    ) {
+      return res.status(401).json({
+        error: 'This password recovery link is no longer valid because credentials were already updated.'
+      });
+    }
+
+    const { data: adminRecord } = await supa
+      .from('admin_users')
+      .select('id, is_active')
+      .eq('id', user.id)
+      .maybeSingle();
+
+    if (adminRecord && adminRecord.is_active === false) {
+      return res.status(403).json({
+        error: 'This administrator account has been deactivated. Contact your super administrator.'
+      });
+    }
+
+    if (refreshToken) {
+      const authClient = createEphemeralAuthClient();
+      if (!authClient) {
+        return res.status(503).json({ error: 'Authentication client unavailable.' });
+      }
+      const { error: setErr } = await authClient.auth.setSession({
+        access_token: accessToken,
+        refresh_token: refreshToken
+      });
+      if (setErr) {
+        const mapped = mapServerRecoveryError(setErr.message);
+        return res.status(mapped.status).json({ error: mapped.message });
+      }
+      const { error: updErr } = await authClient.auth.updateUser({
+        password: newPassword
+      });
+      if (updErr) {
+        const mapped = mapServerRecoveryError(updErr.message);
+        return res.status(mapped.status).json({ error: mapped.message });
+      }
+    } else {
+      const { error: adminUpdErr } = await supa.auth.admin.updateUserById(user.id, {
+        password: newPassword
+      });
+      if (adminUpdErr) {
+        const mapped = mapServerRecoveryError(adminUpdErr.message);
+        return res.status(mapped.status).json({ error: mapped.message });
+      }
+    }
+
+    // Revoke the recovery token and all prior sessions globally
+    revokedTokens.add(accessToken);
+    if (claims.session_id) {
+      revokedSessionIds.add(claims.session_id);
+    }
+
+    const validAfterSec = Math.floor(Date.now() / 1000) + 1;
+    const existingRevoked: string[] = Array.isArray(appMeta.revoked_session_ids)
+      ? appMeta.revoked_session_ids
+      : [];
+    const updatedRevoked = claims.session_id
+      ? [...new Set([...existingRevoked, claims.session_id])].slice(-20)
+      : existingRevoked;
+
+    await supa.auth.admin
+      .updateUserById(user.id, {
+        app_metadata: {
+          ...appMeta,
+          tokens_valid_after_sec: validAfterSec,
+          revoked_session_ids: updatedRevoked
+        }
+      })
+      .catch(() => {});
+
+    await supa.auth.admin.signOut(accessToken, 'global').catch(() => {});
+
+    const msToWait = Math.max(0, validAfterSec * 1000 - Date.now());
+    if (msToWait > 0) {
+      await new Promise((resolve) => setTimeout(resolve, msToWait + 50));
+    }
+
+    return res.json({
+      success: true,
+      message: 'Your password has been updated successfully. Please sign in with your new password.'
+    });
+  } catch (err: any) {
+    const mapped = mapServerRecoveryError(err?.message);
+    return res.status(mapped.status).json({ error: mapped.message });
+  }
+});
 
 // ---------------- SUPABASE ENTITY MAPPERS ----------------
 function mapProductFromDb(row: any) {
