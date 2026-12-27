@@ -40,6 +40,7 @@ export const AdminResetPassword: React.FC<AdminResetPasswordProps> = ({
   const [state, setState] = useState<ScreenState>('verifying');
   const [maskedEmail, setMaskedEmail] = useState<string | undefined>(undefined);
   const [fatalError, setFatalError] = useState<string | null>(null);
+  const [diagnosticCode, setDiagnosticCode] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
   const [newPassword, setNewPassword] = useState('');
@@ -53,11 +54,11 @@ export const AdminResetPassword: React.FC<AdminResetPasswordProps> = ({
   useEffect(() => {
     let active = true;
 
-    // Clear any prior handle if recoveryParams changed
     sessionHandleRef.current?.clear();
     sessionHandleRef.current = null;
     setState('verifying');
     setFatalError(null);
+    setDiagnosticCode(null);
     setFormError(null);
 
     const verifyPromise = recoveryEventPayload
@@ -77,9 +78,11 @@ export const AdminResetPassword: React.FC<AdminResetPasswordProps> = ({
       if (result.ok) {
         sessionHandleRef.current = result.handle;
         setMaskedEmail(result.maskedEmail);
+        setDiagnosticCode(null);
         setState('ready');
       } else {
         setFatalError(result.message);
+        setDiagnosticCode(result.diagnosticCode || null);
         setState('error');
       }
     });
@@ -141,6 +144,7 @@ export const AdminResetPassword: React.FC<AdminResetPasswordProps> = ({
       sessionHandleRef.current?.clear();
       sessionHandleRef.current = null;
       setFatalError(res.message);
+      setDiagnosticCode(res.diagnosticCode || null);
       setState('error');
     }
   };
@@ -204,6 +208,11 @@ export const AdminResetPassword: React.FC<AdminResetPasswordProps> = ({
                   {fatalError ||
                     'This password recovery link is invalid, expired, or has already been used.'}
                 </p>
+                {diagnosticCode && (
+                  <p className="text-[10px] font-mono text-red-300/75 pt-1">
+                    Ref: {diagnosticCode}
+                  </p>
+                )}
               </div>
             </div>
 

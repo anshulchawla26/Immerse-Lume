@@ -28,7 +28,7 @@ function normalizeSupabaseUrl(raw?: string): string | undefined {
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
     const cleanedPath = parsed.pathname
       .replace(/\/+$/, '')
-      .replace(/\/(rest|auth|storage|realtime)\/v1$/i, '');
+      .replace(/\/(rest|auth|storage|realtime|graphql|functions)\/v1$/i, '');
     return parsed.origin + cleanedPath;
   } catch {
     return undefined;
@@ -176,24 +176,48 @@ function isPlainPasswordSessionToken(token: string): boolean {
   }
 }
 
-function mapServerRecoveryError(rawMessage?: string): { status: number; message: string } {
-  const lower = String(rawMessage || '').toLowerCase();
+function mapServerRecoveryError(
+  rawMessage?: string,
+  errorCode?: string,
+  stage = 'server_recovery'
+): { status: number; message: string; diagnosticCode: string } {
+  const code = String(errorCode || '').toLowerCase();
+  const lower = `${code} ${String(rawMessage || '')}`.toLowerCase();
+  const safeCode = (code || 'unknown').replace(/[^a-z0-9_:-]/g, '').slice(0, 48) || 'unknown';
+
   if (isNetworkErrorMessage(rawMessage)) {
     return {
       status: 503,
-      message: 'Unable to reach Supabase authentication service. Please check your connection and try again.'
+      message: 'Unable to reach Supabase authentication service. Please check your connection and try again.',
+      diagnosticCode: `${stage}:network`
+    };
+  }
+  if (
+    lower.includes('invalid api key') ||
+    lower.includes('no api key') ||
+    lower.includes('no suitable key or wrong key type') ||
+    lower.includes('invalid path specified') ||
+    lower.includes('pgrst301') ||
+    lower.includes('pgrst205')
+  ) {
+    return {
+      status: 502,
+      message: 'Supabase authentication configuration could not verify this request. Check SUPABASE_URL and API keys on the server.',
+      diagnosticCode: `${stage}:config_${safeCode}`
     };
   }
   if (lower.includes('same_password') || lower.includes('different from the old password')) {
     return {
       status: 400,
-      message: 'Your new password must be different from your current password.'
+      message: 'Your new password must be different from your current password.',
+      diagnosticCode: `${stage}:same_password`
     };
   }
   if (lower.includes('weak_password') || lower.includes('password should be')) {
     return {
       status: 400,
-      message: 'Please choose a stronger password that meets all security requirements.'
+      message: 'Please choose a stronger password that meets all security requirements.',
+      diagnosticCode: `${stage}:weak_password`
     };
   }
   if (
@@ -203,24 +227,28 @@ function mapServerRecoveryError(rawMessage?: string): { status: number; message:
   ) {
     return {
       status: 401,
-      message: 'This password recovery link has expired or has already been used. Please request a new recovery link.'
+      message: 'This password recovery link has expired or has already been used. Please request a new recovery link.',
+      diagnosticCode: `${stage}:${safeCode === 'unknown' ? 'expired' : safeCode}`
     };
   }
   if (
     lower.includes('session_not_found') ||
     lower.includes('session from session_id') ||
     lower.includes('refresh_token_not_found') ||
+    lower.includes('refresh token is not valid') ||
     lower.includes('already used') ||
     lower.includes('revoked')
   ) {
     return {
       status: 401,
-      message: 'This password recovery link has already been used or is no longer valid. Please request a new recovery link.'
+      message: 'This password recovery link has already been used or is no longer valid. Please request a new recovery link.',
+      diagnosticCode: `${stage}:${safeCode === 'unknown' ? 'session_invalid' : safeCode}`
     };
   }
   return {
     status: 401,
-    message: 'This password recovery link is invalid or has expired. Please request a new recovery link.'
+    message: 'This password recovery link is invalid or has expired. Please request a new recovery link.',
+    diagnosticCode: `${stage}:${safeCode}`
   };
 }
 
@@ -1603,8 +1631,12 @@ app.post('/api/auth/recovery/verify', async (req: Request, res: Response) => {
         type: 'recovery'
       });
       if (otpErr || !otpData?.user || !otpData?.session?.access_token) {
-        const mapped = mapServerRecoveryError(otpErr?.message);
-        return res.status(mapped.status).json({ error: mapped.message });
+        const mapped = mapServerRecoveryError(otpErr?.message, (otpErr as any)?.code, 'server_verify_otp');
+        console.warn('[PasswordRecovery] Verification failed:', {
+          diagnosticCode: mapped.diagnosticCode,
+          httpStatus: (otpErr as any)?.status || null
+        });
+        return res.status(mapped.status).json({ error: mapped.message, diagnosticCode: mapped.diagnosticCode });
       }
       verifiedUser = otpData.user;
       resolvedAccessToken = otpData.session.access_token;
@@ -1612,20 +1644,26 @@ app.post('/api/auth/recovery/verify', async (req: Request, res: Response) => {
     } else {
       if (revokedTokens.has(resolvedAccessToken)) {
         return res.status(401).json({
-          error: 'This password recovery link has already been used or revoked. Please request a new recovery link.'
+          error: 'This password recovery link has already been used or revoked. Please request a new recovery link.',
+          diagnosticCode: 'server_verify:token_revoked'
         });
       }
 
       if (isPlainPasswordSessionToken(resolvedAccessToken)) {
         return res.status(403).json({
-          error: 'Invalid token type. A password recovery link is required.'
+          error: 'Invalid token type. A password recovery link is required.',
+          diagnosticCode: 'server_verify:non_recovery_token'
         });
       }
 
       const { data: userData, error: userErr } = await supa.auth.getUser(resolvedAccessToken);
       if (userErr || !userData?.user) {
-        const mapped = mapServerRecoveryError(userErr?.message);
-        return res.status(mapped.status).json({ error: mapped.message });
+        const mapped = mapServerRecoveryError(userErr?.message, (userErr as any)?.code, 'server_get_user');
+        console.warn('[PasswordRecovery] Token check failed:', {
+          diagnosticCode: mapped.diagnosticCode,
+          httpStatus: (userErr as any)?.status || null
+        });
+        return res.status(mapped.status).json({ error: mapped.message, diagnosticCode: mapped.diagnosticCode });
       }
       verifiedUser = userData.user;
     }
@@ -1679,8 +1717,9 @@ app.post('/api/auth/recovery/verify', async (req: Request, res: Response) => {
         : {})
     });
   } catch (err: any) {
-    const mapped = mapServerRecoveryError(err?.message);
-    return res.status(mapped.status).json({ error: mapped.message });
+    const mapped = mapServerRecoveryError(err?.message, err?.code, 'server_verify_exception');
+    console.warn('[PasswordRecovery] Verify exception:', { diagnosticCode: mapped.diagnosticCode });
+    return res.status(mapped.status).json({ error: mapped.message, diagnosticCode: mapped.diagnosticCode });
   }
 });
 
@@ -1722,8 +1761,8 @@ app.post('/api/auth/recovery/update-password', async (req: Request, res: Respons
   try {
     const { data: userData, error: userErr } = await supa.auth.getUser(accessToken);
     if (userErr || !userData?.user) {
-      const mapped = mapServerRecoveryError(userErr?.message);
-      return res.status(mapped.status).json({ error: mapped.message });
+      const mapped = mapServerRecoveryError(userErr?.message, (userErr as any)?.code, 'server_upd_get_user');
+      return res.status(mapped.status).json({ error: mapped.message, diagnosticCode: mapped.diagnosticCode });
     }
 
     const user = userData.user;
@@ -1736,7 +1775,8 @@ app.post('/api/auth/recovery/update-password', async (req: Request, res: Respons
         (Array.isArray(appMeta.revoked_session_ids) && appMeta.revoked_session_ids.includes(claims.session_id))
       ) {
         return res.status(401).json({
-          error: 'This password recovery link has already been used. Please request a new recovery link.'
+          error: 'This password recovery link has already been used. Please request a new recovery link.',
+          diagnosticCode: 'server_upd:session_revoked'
         });
       }
     }
@@ -1747,7 +1787,8 @@ app.post('/api/auth/recovery/update-password', async (req: Request, res: Respons
       claims.iat < appMeta.tokens_valid_after_sec
     ) {
       return res.status(401).json({
-        error: 'This password recovery link is no longer valid because credentials were already updated.'
+        error: 'This password recovery link is no longer valid because credentials were already updated.',
+        diagnosticCode: 'server_upd:already_updated'
       });
     }
 
@@ -1759,7 +1800,8 @@ app.post('/api/auth/recovery/update-password', async (req: Request, res: Respons
 
     if (adminRecord && adminRecord.is_active === false) {
       return res.status(403).json({
-        error: 'This administrator account has been deactivated. Contact your super administrator.'
+        error: 'This administrator account has been deactivated. Contact your super administrator.',
+        diagnosticCode: 'server_upd:admin_deactivated'
       });
     }
 
@@ -1773,23 +1815,23 @@ app.post('/api/auth/recovery/update-password', async (req: Request, res: Respons
         refresh_token: refreshToken
       });
       if (setErr) {
-        const mapped = mapServerRecoveryError(setErr.message);
-        return res.status(mapped.status).json({ error: mapped.message });
+        const mapped = mapServerRecoveryError(setErr.message, (setErr as any)?.code, 'server_upd_set_session');
+        return res.status(mapped.status).json({ error: mapped.message, diagnosticCode: mapped.diagnosticCode });
       }
       const { error: updErr } = await authClient.auth.updateUser({
         password: newPassword
       });
       if (updErr) {
-        const mapped = mapServerRecoveryError(updErr.message);
-        return res.status(mapped.status).json({ error: mapped.message });
+        const mapped = mapServerRecoveryError(updErr.message, (updErr as any)?.code, 'server_upd_password');
+        return res.status(mapped.status).json({ error: mapped.message, diagnosticCode: mapped.diagnosticCode });
       }
     } else {
       const { error: adminUpdErr } = await supa.auth.admin.updateUserById(user.id, {
         password: newPassword
       });
       if (adminUpdErr) {
-        const mapped = mapServerRecoveryError(adminUpdErr.message);
-        return res.status(mapped.status).json({ error: mapped.message });
+        const mapped = mapServerRecoveryError(adminUpdErr.message, (adminUpdErr as any)?.code, 'server_upd_admin');
+        return res.status(mapped.status).json({ error: mapped.message, diagnosticCode: mapped.diagnosticCode });
       }
     }
 
@@ -1829,8 +1871,9 @@ app.post('/api/auth/recovery/update-password', async (req: Request, res: Respons
       message: 'Your password has been updated successfully. Please sign in with your new password.'
     });
   } catch (err: any) {
-    const mapped = mapServerRecoveryError(err?.message);
-    return res.status(mapped.status).json({ error: mapped.message });
+    const mapped = mapServerRecoveryError(err?.message, err?.code, 'server_upd_exception');
+    console.warn('[PasswordRecovery] Update exception:', { diagnosticCode: mapped.diagnosticCode });
+    return res.status(mapped.status).json({ error: mapped.message, diagnosticCode: mapped.diagnosticCode });
   }
 });
 

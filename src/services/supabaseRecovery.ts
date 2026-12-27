@@ -1,4 +1,4 @@
-import { AuthChangeEvent, Session, SupabaseClient } from '@supabase/supabase-js';
+import { AuthChangeEvent, Session, SupabaseClient, User } from '@supabase/supabase-js';
 import {
   PublicSupabaseConfig,
   createInMemorySupabaseClient,
@@ -20,6 +20,7 @@ export interface RecoveryCallbackParams {
   code?: string;
   errorCode?: string;
   errorDescription?: string;
+  rawTokenSource?: 'token_hash' | 'token' | 'short_otp';
 }
 
 export interface PasswordValidationResult {
@@ -40,7 +41,46 @@ export interface RecoverySessionHandle {
   maskedEmail?: string;
   eventReceived?: 'PASSWORD_RECOVERY' | 'SESSION_VERIFIED';
   clear: () => void;
-  updatePassword: (newPassword: string) => Promise<{ ok: true } | { ok: false; message: string }>;
+  updatePassword: (
+    newPassword: string
+  ) => Promise<{ ok: true } | { ok: false; message: string; diagnosticCode?: string }>;
+}
+
+export type RecoveryResult =
+  | { ok: true; handle: RecoverySessionHandle; maskedEmail?: string }
+  | { ok: false; message: string; diagnosticCode?: string };
+
+/**
+ * Non-sensitive diagnostic logger for password recovery flow troubleshooting.
+ * NEVER pass access tokens, refresh tokens, token hashes, codes, emails, or passwords.
+ */
+function logRecoveryDiagnostic(
+  level: 'info' | 'warn',
+  stage: string,
+  details: Record<string, string | number | boolean | null | undefined>
+): void {
+  const payload = { stage, ...details };
+  if (level === 'warn') {
+    console.warn('[ImmerseLume:PasswordRecovery]', payload);
+  } else {
+    console.info('[ImmerseLume:PasswordRecovery]', payload);
+  }
+}
+
+function getOriginOnly(url?: string | null): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeDiagnosticToken(value?: string | number | null): string {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_:-]/g, '')
+    .slice(0, 48);
 }
 
 const KNOWN_AUTH_ERROR_CODES = new Set([
@@ -112,10 +152,17 @@ export function extractAndScrubRecoveryParams(forceRefresh = false): RecoveryCal
     const type = (hashParams.get('type') || searchParams.get('type') || '').toLowerCase();
     const accessToken = hashParams.get('access_token') || searchParams.get('access_token') || '';
     const refreshToken = hashParams.get('refresh_token') || searchParams.get('refresh_token') || '';
-    const tokenHash =
-      searchParams.get('token_hash') ||
-      hashParams.get('token_hash') ||
-      (type === 'recovery' ? searchParams.get('token') || hashParams.get('token') || '' : '');
+    const rawTokenHash = searchParams.get('token_hash') || hashParams.get('token_hash') || '';
+    const rawTokenParam =
+      type === 'recovery' ? searchParams.get('token') || hashParams.get('token') || '' : '';
+    const tokenHash = rawTokenHash || rawTokenParam;
+    const rawTokenSource: RecoveryCallbackParams['rawTokenSource'] = rawTokenHash
+      ? 'token_hash'
+      : rawTokenParam
+      ? /^\d{6,8}$/.test(rawTokenParam.trim())
+        ? 'short_otp'
+        : 'token'
+      : undefined;
     const code = searchParams.get('code') || hashParams.get('code') || '';
 
     const error = (hashParams.get('error') || searchParams.get('error') || '').toLowerCase();
@@ -146,6 +193,13 @@ export function extractAndScrubRecoveryParams(forceRefresh = false): RecoveryCal
         errorDescription
       };
       cachedRecoveryParams = parsed;
+      logRecoveryDiagnostic('warn', 'url_parsed', {
+        kind: 'error',
+        onResetPath,
+        errorCode: sanitizeDiagnosticToken(parsed.errorCode) || 'error',
+        hasHash: Boolean(window.location.hash),
+        hasSearch: Boolean(window.location.search)
+      });
       scrubUrl();
       return parsed;
     }
@@ -161,6 +215,15 @@ export function extractAndScrubRecoveryParams(forceRefresh = false): RecoveryCal
         refreshToken: refreshToken || undefined
       };
       cachedRecoveryParams = parsed;
+      logRecoveryDiagnostic('info', 'url_parsed', {
+        kind: 'tokens',
+        onResetPath,
+        hasTypeRecovery: type === 'recovery',
+        hasAccessToken: true,
+        hasRefreshToken: Boolean(refreshToken),
+        inHash: Boolean(hashParams.get('access_token')),
+        inSearch: Boolean(searchParams.get('access_token'))
+      });
       scrubUrl();
       return parsed;
     }
@@ -168,9 +231,17 @@ export function extractAndScrubRecoveryParams(forceRefresh = false): RecoveryCal
     if (tokenHash && (type === 'recovery' || onResetPath)) {
       const parsed: RecoveryCallbackParams = {
         kind: 'token_hash',
-        tokenHash
+        tokenHash,
+        rawTokenSource
       };
       cachedRecoveryParams = parsed;
+      logRecoveryDiagnostic('info', 'url_parsed', {
+        kind: 'token_hash',
+        onResetPath,
+        rawTokenSource,
+        inHash: Boolean(hashParams.get('token_hash') || hashParams.get('token')),
+        inSearch: Boolean(searchParams.get('token_hash') || searchParams.get('token'))
+      });
       scrubUrl();
       return parsed;
     }
@@ -181,6 +252,13 @@ export function extractAndScrubRecoveryParams(forceRefresh = false): RecoveryCal
         code
       };
       cachedRecoveryParams = parsed;
+      logRecoveryDiagnostic('info', 'url_parsed', {
+        kind: 'code',
+        onResetPath,
+        hasTypeRecovery: type === 'recovery',
+        inHash: Boolean(hashParams.get('code')),
+        inSearch: Boolean(searchParams.get('code'))
+      });
       scrubUrl();
       return parsed;
     }
@@ -188,6 +266,12 @@ export function extractAndScrubRecoveryParams(forceRefresh = false): RecoveryCal
     if (onResetPath) {
       const parsed: RecoveryCallbackParams = { kind: 'empty' };
       cachedRecoveryParams = parsed;
+      logRecoveryDiagnostic('info', 'url_parsed', {
+        kind: 'empty',
+        onResetPath: true,
+        hasHash: Boolean(window.location.hash),
+        hasSearch: Boolean(window.location.search)
+      });
       return parsed;
     }
 
@@ -240,13 +324,44 @@ export function maskEmail(email?: string | null): string | undefined {
   return `${visible}***@${domain}`;
 }
 
-export function mapRecoveryError(rawCodeOrMessage?: string): string {
-  const lower = String(rawCodeOrMessage || '').toLowerCase();
+export interface RecoveryErrorMeta {
+  errorCode?: string | null;
+  status?: number | null;
+  stage?: string;
+}
+
+export function buildRecoveryDiagnosticCode(meta?: RecoveryErrorMeta, fallbackReason = 'unknown'): string {
+  const stage = sanitizeDiagnosticToken(meta?.stage) || 'verify';
+  const code = sanitizeDiagnosticToken(meta?.errorCode) || sanitizeDiagnosticToken(fallbackReason) || 'unknown';
+  const statusPart = typeof meta?.status === 'number' && meta.status > 0 ? `:${meta.status}` : '';
+  return `${stage}:${code}${statusPart}`;
+}
+
+export function mapRecoveryError(rawCodeOrMessage?: string, meta?: RecoveryErrorMeta): string {
+  const lower = `${String(meta?.errorCode || '')} ${String(rawCodeOrMessage || '')}`.toLowerCase();
+
+  if (
+    lower.includes('no suitable key or wrong key type') ||
+    lower.includes('invalid path specified') ||
+    lower.includes('pgrst301') ||
+    lower.includes('pgrst205') ||
+    lower.includes('requested path is invalid')
+  ) {
+    return 'The authentication endpoint URL appears misconfigured (for example, containing /rest/v1). Check SUPABASE_URL / VITE_SUPABASE_URL in your deployment settings and redeploy.';
+  }
+
+  if (
+    lower.includes('invalid api key') ||
+    lower.includes('no api key found')
+  ) {
+    return 'The Supabase public API key configured for this site was rejected. Verify SUPABASE_ANON_KEY / VITE_SUPABASE_ANON_KEY matches your Supabase project.';
+  }
 
   if (
     lower.includes('fetch failed') ||
     lower.includes('networkerror') ||
     lower.includes('failed to fetch') ||
+    lower.includes('load failed') ||
     lower.includes('timeout') ||
     lower.includes('unreachable')
   ) {
@@ -265,7 +380,12 @@ export function mapRecoveryError(rawCodeOrMessage?: string): string {
     return 'Please choose a stronger password that meets all requirements below.';
   }
 
-  if (lower.includes('flow_state_not_found') || lower.includes('code verifier') || lower.includes('pkce')) {
+  if (
+    lower.includes('flow_state_not_found') ||
+    lower.includes('invalid flow state') ||
+    lower.includes('code verifier') ||
+    lower.includes('pkce')
+  ) {
     return 'This recovery link could not be verified in this browser session. Please request a new password recovery email and open it in the same browser.';
   }
 
@@ -286,16 +406,27 @@ export function mapRecoveryError(rawCodeOrMessage?: string): string {
     lower.includes('session_not_found') ||
     lower.includes('session from session_id') ||
     lower.includes('refresh_token_not_found') ||
+    lower.includes('refresh token is not valid') ||
+    lower.includes('invalid refresh token') ||
     lower.includes('revoked') ||
     lower.includes('already updated')
   ) {
     return 'This password recovery link has already been used or is no longer valid. Please request a new password recovery email.';
   }
 
+  if (lower.includes('user_not_found') || lower.includes('user from sub claim')) {
+    return 'The account associated with this recovery link could not be found.';
+  }
+
+  if (lower.includes('auth session missing')) {
+    return 'Your password recovery session is missing or has expired. Please request a new password recovery email.';
+  }
+
   if (
     lower.includes('invalid_grant') ||
     lower.includes('invalid jwt') ||
     lower.includes('bad_jwt') ||
+    lower.includes('signature is invalid') ||
     lower.includes('invalid token') ||
     lower.includes('token is invalid') ||
     lower.includes('access_denied') ||
@@ -324,37 +455,76 @@ function isJwtExpiredLocally(token: string): boolean {
   }
 }
 
+function classifyFailureReason(rawMessage?: string, errorCode?: string | null): string {
+  const combined = `${errorCode || ''} ${rawMessage || ''}`.toLowerCase();
+  if (errorCode) return sanitizeDiagnosticToken(errorCode);
+  if (combined.includes('no suitable key') || combined.includes('pgrst301')) return 'wrong_url_path';
+  if (combined.includes('invalid path specified') || combined.includes('pgrst205')) return 'invalid_url_path';
+  if (combined.includes('invalid api key') || combined.includes('no api key')) return 'invalid_api_key';
+  if (combined.includes('invalid flow state') || combined.includes('code verifier')) return 'flow_state_missing';
+  if (combined.includes('refresh token is not valid') || combined.includes('refresh_token_not_found')) return 'invalid_refresh_token';
+  if (combined.includes('signature is invalid') || combined.includes('bad_jwt')) return 'bad_jwt';
+  if (combined.includes('expired')) return 'expired';
+  if (combined.includes('load failed') || combined.includes('failed to fetch') || combined.includes('fetch failed')) return 'network';
+  if (combined.includes('auth session missing')) return 'session_missing';
+  return 'unclassified';
+}
+
 /**
- * Wraps an already-established Supabase Auth recovery session (for example from an
- * `onAuthStateChange('PASSWORD_RECOVERY', session)` event) in a verified,
+ * Wraps an already-established Supabase Auth recovery session in a verified,
  * strictly in-memory RecoverySessionHandle.
+ *
+ * When `preVerifiedUser` is provided (from `setSession`, `verifyOtp`, or
+ * `exchangeCodeForSession`), avoids a redundant `getUser()` network round-trip.
  */
 export async function createRecoveryHandleFromClient(
   client: SupabaseClient,
   session: Session,
-  eventReceived: 'PASSWORD_RECOVERY' | 'SESSION_VERIFIED' = 'PASSWORD_RECOVERY'
-): Promise<
-  | { ok: true; handle: RecoverySessionHandle; maskedEmail?: string }
-  | { ok: false; message: string }
-> {
+  eventReceived: 'PASSWORD_RECOVERY' | 'SESSION_VERIFIED' = 'PASSWORD_RECOVERY',
+  preVerifiedUser?: User | null
+): Promise<RecoveryResult> {
   if (!session?.access_token) {
-    return { ok: false, message: mapRecoveryError('invalid token') };
+    const diagnosticCode = buildRecoveryDiagnosticCode({ stage: 'get_user', errorCode: 'missing_access_token' });
+    logRecoveryDiagnostic('warn', 'get_user', { diagnosticCode });
+    return { ok: false, message: mapRecoveryError('invalid token', { stage: 'get_user' }), diagnosticCode };
   }
 
   let activeClient: SupabaseClient | null = client;
 
   try {
-    // Confirm live with Supabase Auth so already-used / revoked sessions are rejected immediately
-    const { data: userData, error: userErr } = await activeClient.auth.getUser(
-      session.access_token
-    );
-    if (userErr || !userData?.user) {
-      await activeClient.auth.signOut({ scope: 'local' }).catch(() => {});
-      activeClient = null;
-      return { ok: false, message: mapRecoveryError(userErr?.message) };
+    let verifiedUser: User | null = preVerifiedUser || null;
+
+    if (!verifiedUser) {
+      // Confirm live with Supabase Auth so already-used / revoked sessions are rejected immediately
+      const { data: userData, error: userErr } = await activeClient.auth.getUser(
+        session.access_token
+      );
+      if (userErr || !userData?.user) {
+        const meta: RecoveryErrorMeta = {
+          stage: 'get_user',
+          errorCode: (userErr as any)?.code || null,
+          status: (userErr as any)?.status || null
+        };
+        const reason = classifyFailureReason(userErr?.message, meta.errorCode);
+        const diagnosticCode = buildRecoveryDiagnosticCode(meta, reason);
+        logRecoveryDiagnostic('warn', 'get_user', {
+          diagnosticCode,
+          errorName: userErr?.name || null,
+          httpStatus: meta.status
+        });
+        await activeClient.auth.signOut({ scope: 'local' }).catch(() => {});
+        activeClient = null;
+        return { ok: false, message: mapRecoveryError(userErr?.message, meta), diagnosticCode };
+      }
+      verifiedUser = userData.user;
     }
 
-    const verifiedEmail = maskEmail(userData.user.email);
+    const verifiedEmail = maskEmail(verifiedUser.email);
+    logRecoveryDiagnostic('info', 'session_ready', {
+      mode: 'client',
+      eventReceived,
+      hasEmail: Boolean(verifiedEmail)
+    });
 
     const handle: RecoverySessionHandle = {
       mode: 'client',
@@ -371,7 +541,8 @@ export async function createRecoveryHandleFromClient(
         if (!activeClient) {
           return {
             ok: false,
-            message: 'Your recovery session has expired or already been used. Please request a new link.'
+            message: 'Your recovery session has expired or already been used. Please request a new link.',
+            diagnosticCode: 'update_password:session_cleared'
           };
         }
         try {
@@ -379,15 +550,34 @@ export async function createRecoveryHandleFromClient(
             password: newPassword
           });
           if (updateErr) {
-            return { ok: false, message: mapRecoveryError(updateErr.message) };
+            const meta: RecoveryErrorMeta = {
+              stage: 'update_password',
+              errorCode: (updateErr as any)?.code || null,
+              status: (updateErr as any)?.status || null
+            };
+            const reason = classifyFailureReason(updateErr.message, meta.errorCode);
+            const diagnosticCode = buildRecoveryDiagnosticCode(meta, reason);
+            logRecoveryDiagnostic('warn', 'update_password', {
+              diagnosticCode,
+              httpStatus: meta.status
+            });
+            return { ok: false, message: mapRecoveryError(updateErr.message, meta), diagnosticCode };
           }
 
+          logRecoveryDiagnostic('info', 'complete', { mode: 'client' });
           // Revoke recovery session and any prior sessions globally
           await activeClient.auth.signOut({ scope: 'global' }).catch(() => {});
           activeClient = null;
           return { ok: true };
         } catch (err: any) {
-          return { ok: false, message: mapRecoveryError(err?.message) };
+          const meta: RecoveryErrorMeta = {
+            stage: 'update_password',
+            errorCode: err?.code || null,
+            status: err?.status || null
+          };
+          const diagnosticCode = buildRecoveryDiagnosticCode(meta, classifyFailureReason(err?.message, meta.errorCode));
+          logRecoveryDiagnostic('warn', 'update_password', { diagnosticCode, errorName: err?.name || null });
+          return { ok: false, message: mapRecoveryError(err?.message, meta), diagnosticCode };
         }
       }
     };
@@ -395,7 +585,14 @@ export async function createRecoveryHandleFromClient(
     return { ok: true, handle, maskedEmail: verifiedEmail };
   } catch (err: any) {
     activeClient = null;
-    return { ok: false, message: mapRecoveryError(err?.message) };
+    const meta: RecoveryErrorMeta = {
+      stage: 'get_user',
+      errorCode: err?.code || null,
+      status: err?.status || null
+    };
+    const diagnosticCode = buildRecoveryDiagnosticCode(meta, classifyFailureReason(err?.message, meta.errorCode));
+    logRecoveryDiagnostic('warn', 'get_user', { diagnosticCode, errorName: err?.name || null });
+    return { ok: false, message: mapRecoveryError(err?.message, meta), diagnosticCode };
   }
 }
 
@@ -406,44 +603,75 @@ export async function createRecoveryHandleFromClient(
  */
 export async function establishRecoverySession(
   params: RecoveryCallbackParams
-): Promise<
-  | { ok: true; handle: RecoverySessionHandle; maskedEmail?: string }
-  | { ok: false; message: string }
-> {
+): Promise<RecoveryResult> {
   if (params.kind === 'error') {
+    const meta: RecoveryErrorMeta = {
+      stage: 'callback_error',
+      errorCode: params.errorCode || 'error'
+    };
+    const diagnosticCode = buildRecoveryDiagnosticCode(meta, params.errorCode || 'callback_error');
+    logRecoveryDiagnostic('warn', 'callback_error', { diagnosticCode });
     return {
       ok: false,
-      message: mapRecoveryError(`${params.errorCode || ''} ${params.errorDescription || ''}`)
+      message: mapRecoveryError(`${params.errorCode || ''} ${params.errorDescription || ''}`, meta),
+      diagnosticCode
     };
   }
 
   if (params.kind === 'empty') {
+    logRecoveryDiagnostic('info', 'empty_callback', {});
     return {
       ok: false,
       message:
-        'No active password recovery link was found. Recovery links are single-use and expire shortly after they are issued.'
+        'No active password recovery link was found. Recovery links are single-use and expire shortly after they are issued.',
+      diagnosticCode: 'url_parsed:empty'
+    };
+  }
+
+  if (params.kind === 'token_hash' && params.rawTokenSource === 'short_otp') {
+    const diagnosticCode = 'url_parsed:short_otp_missing_email';
+    logRecoveryDiagnostic('warn', 'token_format', { diagnosticCode });
+    return {
+      ok: false,
+      message:
+        'This recovery link contains a numeric OTP code instead of a token hash. Configure the Supabase recovery email template to use {{ .TokenHash }} or the default confirmation URL.',
+      diagnosticCode
     };
   }
 
   if (params.kind === 'tokens' && params.accessToken && isJwtExpiredLocally(params.accessToken)) {
+    const diagnosticCode = 'url_parsed:jwt_expired_local';
+    logRecoveryDiagnostic('warn', 'jwt_expiry_check', { diagnosticCode });
     return {
       ok: false,
       message:
-        'This password recovery link has expired or has already been used. Please request a new password recovery email.'
+        'This password recovery link has expired or has already been used. Please request a new password recovery email.',
+      diagnosticCode
     };
   }
 
   let config: PublicSupabaseConfig;
   try {
     config = await resolvePublicSupabaseConfig();
+    logRecoveryDiagnostic('info', 'config_resolved', {
+      configured: config.configured,
+      source: config.source || null,
+      targetOrigin: getOriginOnly(config.supabaseUrl),
+      hasSafeAnonKey: Boolean(config.supabaseAnonKey),
+      useServerRecovery: config.useServerRecovery,
+      urlWasNormalized: Boolean(config.urlWasNormalized)
+    });
   } catch (err: any) {
-    return { ok: false, message: mapRecoveryError(err?.message) };
+    const diagnosticCode = buildRecoveryDiagnosticCode({ stage: 'config' }, classifyFailureReason(err?.message));
+    logRecoveryDiagnostic('warn', 'config_resolved', { diagnosticCode, errorName: err?.name || null });
+    return { ok: false, message: mapRecoveryError(err?.message, { stage: 'config' }), diagnosticCode };
   }
 
   if (!config.configured || !config.supabaseUrl) {
     return {
       ok: false,
-      message: 'Supabase authentication is not configured for this environment.'
+      message: 'Supabase authentication is not configured for this environment.',
+      diagnosticCode: 'config:missing_supabase_url'
     };
   }
 
@@ -475,6 +703,7 @@ export async function establishRecoverySession(
 
     try {
       let establishedSession: Session | null = null;
+      let verifiedUser: User | null = null;
 
       if (params.kind === 'tokens' && params.accessToken && params.refreshToken) {
         const { data: sessionData, error: sessionErr } = await client.auth.setSession({
@@ -483,10 +712,24 @@ export async function establishRecoverySession(
         });
 
         if (sessionErr || !sessionData?.session?.access_token) {
+          const meta: RecoveryErrorMeta = {
+            stage: 'set_session',
+            errorCode: (sessionErr as any)?.code || null,
+            status: (sessionErr as any)?.status || null
+          };
+          const reason = classifyFailureReason(sessionErr?.message, meta.errorCode);
+          const diagnosticCode = buildRecoveryDiagnosticCode(meta, reason);
+          logRecoveryDiagnostic('warn', 'set_session', {
+            diagnosticCode,
+            errorName: sessionErr?.name || null,
+            httpStatus: meta.status,
+            hasSession: Boolean(sessionData?.session)
+          });
           cleanupListener();
-          return { ok: false, message: mapRecoveryError(sessionErr?.message) };
+          return { ok: false, message: mapRecoveryError(sessionErr?.message, meta), diagnosticCode };
         }
         establishedSession = sessionData.session;
+        verifiedUser = sessionData.user || sessionData.session.user || null;
       } else if (params.kind === 'token_hash' && params.tokenHash) {
         const { data: otpData, error: otpErr } = await client.auth.verifyOtp({
           token_hash: params.tokenHash,
@@ -494,23 +737,54 @@ export async function establishRecoverySession(
         });
 
         if (otpErr || !otpData?.session || !otpData?.user) {
+          const meta: RecoveryErrorMeta = {
+            stage: 'verify_otp',
+            errorCode: (otpErr as any)?.code || null,
+            status: (otpErr as any)?.status || null
+          };
+          const reason = classifyFailureReason(otpErr?.message, meta.errorCode);
+          const diagnosticCode = buildRecoveryDiagnosticCode(meta, reason);
+          logRecoveryDiagnostic('warn', 'verify_otp', {
+            diagnosticCode,
+            errorName: otpErr?.name || null,
+            httpStatus: meta.status,
+            rawTokenSource: params.rawTokenSource || null
+          });
           cleanupListener();
-          return { ok: false, message: mapRecoveryError(otpErr?.message) };
+          return { ok: false, message: mapRecoveryError(otpErr?.message, meta), diagnosticCode };
         }
         establishedSession = otpData.session;
+        verifiedUser = otpData.user;
       } else if (params.kind === 'code' && params.code) {
         const { data: codeData, error: codeErr } = await client.auth.exchangeCodeForSession(
           params.code
         );
 
         if (codeErr || !codeData?.session || !codeData?.user) {
+          const meta: RecoveryErrorMeta = {
+            stage: 'exchange_code',
+            errorCode: (codeErr as any)?.code || null,
+            status: (codeErr as any)?.status || null
+          };
+          const reason = classifyFailureReason(codeErr?.message, meta.errorCode);
+          const diagnosticCode = buildRecoveryDiagnosticCode(meta, reason);
+          logRecoveryDiagnostic('warn', 'exchange_code', {
+            diagnosticCode,
+            errorName: codeErr?.name || null,
+            httpStatus: meta.status
+          });
           cleanupListener();
-          return { ok: false, message: mapRecoveryError(codeErr?.message) };
+          return { ok: false, message: mapRecoveryError(codeErr?.message, meta), diagnosticCode };
         }
         establishedSession = codeData.session;
+        verifiedUser = codeData.user;
       } else {
         cleanupListener();
-        return { ok: false, message: mapRecoveryError('invalid token') };
+        return {
+          ok: false,
+          message: mapRecoveryError('invalid token', { stage: 'client_verify' }),
+          diagnosticCode: 'client_verify:unsupported_params'
+        };
       }
 
       cleanupListener();
@@ -518,20 +792,31 @@ export async function establishRecoverySession(
       return await createRecoveryHandleFromClient(
         client,
         establishedSession,
-        sawPasswordRecoveryEvent ? 'PASSWORD_RECOVERY' : 'SESSION_VERIFIED'
+        sawPasswordRecoveryEvent ? 'PASSWORD_RECOVERY' : 'SESSION_VERIFIED',
+        verifiedUser
       );
     } catch (err: any) {
       cleanupListener();
-      return { ok: false, message: mapRecoveryError(err?.message) };
+      const meta: RecoveryErrorMeta = {
+        stage: 'client_verify_exception',
+        errorCode: err?.code || null,
+        status: err?.status || null
+      };
+      const diagnosticCode = buildRecoveryDiagnosticCode(meta, classifyFailureReason(err?.message, meta.errorCode));
+      logRecoveryDiagnostic('warn', 'client_verify_exception', { diagnosticCode, errorName: err?.name || null });
+      return { ok: false, message: mapRecoveryError(err?.message, meta), diagnosticCode };
     }
   }
 
   // Path 2: Server-assisted recovery via ephemeral Supabase client on backend
   // (Used when Vercel only has SUPABASE_SERVICE_ROLE_KEY or callback omitted refresh_token)
   if (params.kind === 'code') {
+    const diagnosticCode = 'server_verify:pkce_unsupported';
+    logRecoveryDiagnostic('warn', 'server_verify', { diagnosticCode });
     return {
       ok: false,
-      message: mapRecoveryError('pkce')
+      message: mapRecoveryError('pkce', { stage: 'server_verify' }),
+      diagnosticCode
     };
   }
 
@@ -549,9 +834,18 @@ export async function establishRecoverySession(
 
     const verifyBody = await verifyRes.json().catch(() => ({}));
     if (!verifyRes.ok || !verifyBody?.valid) {
+      const diagnosticCode =
+        typeof verifyBody?.diagnosticCode === 'string'
+          ? verifyBody.diagnosticCode
+          : `server_verify:http_${verifyRes.status}`;
+      logRecoveryDiagnostic('warn', 'server_verify', {
+        diagnosticCode,
+        httpStatus: verifyRes.status
+      });
       return {
         ok: false,
-        message: verifyBody?.error || mapRecoveryError('invalid token')
+        message: verifyBody?.error || mapRecoveryError('invalid token', { stage: 'server_verify' }),
+        diagnosticCode
       };
     }
 
@@ -560,6 +854,11 @@ export async function establishRecoverySession(
     let memRefreshToken: string | null =
       verifyBody.sessionRefreshToken || params.refreshToken || null;
     const masked = verifyBody.maskedEmail as string | undefined;
+
+    logRecoveryDiagnostic('info', 'session_ready', {
+      mode: 'server',
+      hasEmail: Boolean(masked)
+    });
 
     const handle: RecoverySessionHandle = {
       mode: 'server',
@@ -573,7 +872,8 @@ export async function establishRecoverySession(
         if (!memAccessToken) {
           return {
             ok: false,
-            message: 'Your recovery session has expired or already been used. Please request a new link.'
+            message: 'Your recovery session has expired or already been used. Please request a new link.',
+            diagnosticCode: 'server_update_password:session_cleared'
           };
         }
         try {
@@ -589,22 +889,46 @@ export async function establishRecoverySession(
           });
           const updBody = await updRes.json().catch(() => ({}));
           if (!updRes.ok) {
+            const diagnosticCode =
+              typeof updBody?.diagnosticCode === 'string'
+                ? updBody.diagnosticCode
+                : `server_update_password:http_${updRes.status}`;
+            logRecoveryDiagnostic('warn', 'server_update_password', {
+              diagnosticCode,
+              httpStatus: updRes.status
+            });
             return {
               ok: false,
-              message: updBody?.error || mapRecoveryError('invalid token')
+              message: updBody?.error || mapRecoveryError('invalid token', { stage: 'server_update_password' }),
+              diagnosticCode
             };
           }
+          logRecoveryDiagnostic('info', 'complete', { mode: 'server' });
           memAccessToken = null;
           memRefreshToken = null;
           return { ok: true };
         } catch (err: any) {
-          return { ok: false, message: mapRecoveryError(err?.message) };
+          const diagnosticCode = buildRecoveryDiagnosticCode(
+            { stage: 'server_update_password' },
+            classifyFailureReason(err?.message)
+          );
+          logRecoveryDiagnostic('warn', 'server_update_password', { diagnosticCode, errorName: err?.name || null });
+          return {
+            ok: false,
+            message: mapRecoveryError(err?.message, { stage: 'server_update_password' }),
+            diagnosticCode
+          };
         }
       }
     };
 
     return { ok: true, handle, maskedEmail: masked };
   } catch (err: any) {
-    return { ok: false, message: mapRecoveryError(err?.message) };
+    const diagnosticCode = buildRecoveryDiagnosticCode(
+      { stage: 'server_verify' },
+      classifyFailureReason(err?.message)
+    );
+    logRecoveryDiagnostic('warn', 'server_verify', { diagnosticCode, errorName: err?.name || null });
+    return { ok: false, message: mapRecoveryError(err?.message, { stage: 'server_verify' }), diagnosticCode };
   }
 }

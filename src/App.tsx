@@ -72,6 +72,8 @@ import {
   subscribeToPasswordRecovery
 } from './services/supabaseClient';
 
+const EMPTY_RECOVERY_PARAMS: RecoveryCallbackParams = { kind: 'empty' };
+
 export default function App() {
   // Detect and immediately scrub any Supabase password recovery tokens before first render
   const [recoveryParams, setRecoveryParams] = useState<RecoveryCallbackParams | null>(() =>
@@ -307,7 +309,7 @@ export default function App() {
   if (recoveryParams !== null || recoveryEventPayload !== null || isPasswordResetPath(currentPath)) {
     return (
       <AdminResetPassword
-        recoveryParams={recoveryParams || { kind: 'empty' }}
+        recoveryParams={recoveryParams || EMPTY_RECOVERY_PARAMS}
         recoveryEventPayload={recoveryEventPayload}
         onSuccessRedirectToAdmin={() => {
           removeAuthToken();

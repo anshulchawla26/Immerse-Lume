@@ -5,6 +5,8 @@ export interface PublicSupabaseConfig {
   supabaseUrl: string | null;
   supabaseAnonKey: string | null;
   useServerRecovery: boolean;
+  source?: 'vite_env' | 'public_config_api';
+  urlWasNormalized?: boolean;
 }
 
 /**
@@ -51,19 +53,23 @@ export function isSafeBrowserAnonKey(key?: string | null): boolean {
   return false;
 }
 
-function normalizeBrowserSupabaseUrl(raw?: string | null): string | null {
-  if (!raw || typeof raw !== 'string') return null;
+function normalizeBrowserSupabaseUrl(raw?: string | null): { url: string | null; strippedSubpath: boolean } {
+  if (!raw || typeof raw !== 'string') return { url: null, strippedSubpath: false };
   const cleaned = raw.trim().replace(/^['"]+|['"]+$/g, '');
-  if (!cleaned) return null;
+  if (!cleaned) return { url: null, strippedSubpath: false };
   try {
     const parsed = new URL(cleaned);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    const path = parsed.pathname
-      .replace(/\/+$/, '')
-      .replace(/\/(rest|auth|storage|realtime)\/v1$/i, '');
-    return parsed.origin + path;
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { url: null, strippedSubpath: false };
+    }
+    const rawPath = parsed.pathname.replace(/\/+$/, '');
+    const strippedPath = rawPath.replace(/\/(rest|auth|storage|realtime|graphql|functions)\/v1$/i, '');
+    return {
+      url: parsed.origin + strippedPath,
+      strippedSubpath: strippedPath !== rawPath
+    };
   } catch {
-    return null;
+    return { url: null, strippedSubpath: false };
   }
 }
 
@@ -72,19 +78,21 @@ function normalizeBrowserSupabaseUrl(raw?: string | null): string | null {
  */
 export function getSyncViteSupabaseConfig(): PublicSupabaseConfig | null {
   const env = (import.meta as any).env || {};
-  const viteUrl =
+  const normalized =
     typeof env.VITE_SUPABASE_URL === 'string'
       ? normalizeBrowserSupabaseUrl(env.VITE_SUPABASE_URL)
-      : null;
+      : { url: null, strippedSubpath: false };
   const viteAnon =
     typeof env.VITE_SUPABASE_ANON_KEY === 'string' ? env.VITE_SUPABASE_ANON_KEY.trim() : '';
 
-  if (viteUrl && isSafeBrowserAnonKey(viteAnon)) {
+  if (normalized.url && isSafeBrowserAnonKey(viteAnon)) {
     return {
       configured: true,
-      supabaseUrl: viteUrl,
+      supabaseUrl: normalized.url,
       supabaseAnonKey: viteAnon,
-      useServerRecovery: false
+      useServerRecovery: false,
+      source: 'vite_env',
+      urlWasNormalized: normalized.strippedSubpath
     };
   }
   return null;
@@ -104,15 +112,18 @@ export async function resolvePublicSupabaseConfig(): Promise<PublicSupabaseConfi
     cachedConfigPromise = fetch('/api/auth/public-config', { cache: 'no-store' })
       .then(async (res) => {
         if (!res.ok) {
-          throw new Error('Unable to reach authentication service configuration.');
+          throw new Error(`Unable to reach authentication service configuration (HTTP ${res.status}).`);
         }
         const data = await res.json();
         const safeAnon = isSafeBrowserAnonKey(data?.supabaseAnonKey) ? data.supabaseAnonKey : null;
+        const normalized = normalizeBrowserSupabaseUrl(data?.supabaseUrl);
         return {
           configured: Boolean(data?.configured),
-          supabaseUrl: normalizeBrowserSupabaseUrl(data?.supabaseUrl),
+          supabaseUrl: normalized.url,
           supabaseAnonKey: safeAnon,
-          useServerRecovery: Boolean(data?.useServerRecovery) || !safeAnon
+          useServerRecovery: Boolean(data?.useServerRecovery) || !safeAnon,
+          source: 'public_config_api' as const,
+          urlWasNormalized: normalized.strippedSubpath
         };
       })
       .catch((err) => {
