@@ -1,4 +1,9 @@
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { AuthChangeEvent, Session, SupabaseClient } from '@supabase/supabase-js';
+import {
+  PublicSupabaseConfig,
+  createInMemorySupabaseClient,
+  resolvePublicSupabaseConfig
+} from './supabaseClient';
 
 export const PASSWORD_RESET_PATHS = ['/reset-password', '/admin/reset-password', '/update-password'];
 
@@ -33,6 +38,7 @@ export interface PasswordValidationResult {
 export interface RecoverySessionHandle {
   mode: 'client' | 'server';
   maskedEmail?: string;
+  eventReceived?: 'PASSWORD_RECOVERY' | 'SESSION_VERIFIED';
   clear: () => void;
   updatePassword: (newPassword: string) => Promise<{ ok: true } | { ok: false; message: string }>;
 }
@@ -51,19 +57,56 @@ const KNOWN_AUTH_ERROR_CODES = new Set([
 ]);
 
 /**
+ * In-memory cache for the initial page-load recovery callback so React StrictMode
+ * double-invocations or repeated checks never lose parameters after scrubbing the URL.
+ * Never persisted to localStorage / sessionStorage.
+ */
+let cachedRecoveryParams: RecoveryCallbackParams | null = null;
+let hasEvaluatedInitialUrl = false;
+
+export function clearCachedRecoveryParams(): void {
+  cachedRecoveryParams = null;
+}
+
+/**
+ * Parses hash fragments safely, including standard `#key=value`, `#?key=value`,
+ * and double-hash formats like `/#/reset-password#access_token=...`.
+ */
+function parseHashParams(rawHashValue: string): URLSearchParams {
+  const cleaned = (rawHashValue || '').replace(/^#/, '');
+  if (!cleaned) return new URLSearchParams();
+
+  // If multiple '#' segments exist, prefer the segment containing auth key-value pairs
+  const segments = cleaned.split('#');
+  const candidate =
+    [...segments].reverse().find((seg) => seg.includes('=')) || cleaned;
+
+  const normalized = candidate.startsWith('?')
+    ? candidate.slice(1)
+    : candidate.includes('?') && candidate.indexOf('?') < candidate.indexOf('=')
+    ? candidate.slice(candidate.indexOf('?') + 1)
+    : candidate;
+
+  return normalized.includes('=') ? new URLSearchParams(normalized) : new URLSearchParams();
+}
+
+/**
  * Parses Supabase password recovery callback parameters from the current URL
  * (hash fragment or query string) and immediately scrubs sensitive tokens
  * from browser history / address bar via history.replaceState.
  *
  * Tokens are NEVER logged or persisted to localStorage / sessionStorage.
  */
-export function extractAndScrubRecoveryParams(): RecoveryCallbackParams | null {
+export function extractAndScrubRecoveryParams(forceRefresh = false): RecoveryCallbackParams | null {
+  if (!forceRefresh && hasEvaluatedInitialUrl && cachedRecoveryParams !== null) {
+    return cachedRecoveryParams;
+  }
+
   try {
     const pathname = window.location.pathname || '/';
     const onResetPath = isPasswordResetPath(pathname);
 
-    const rawHash = (window.location.hash || '').replace(/^#/, '');
-    const hashParams = rawHash.includes('=') ? new URLSearchParams(rawHash) : new URLSearchParams();
+    const hashParams = parseHashParams(window.location.hash || '');
     const searchParams = new URLSearchParams(window.location.search || '');
 
     const type = (hashParams.get('type') || searchParams.get('type') || '').toLowerCase();
@@ -94,13 +137,17 @@ export function extractAndScrubRecoveryParams(): RecoveryCallbackParams | null {
       }
     };
 
+    hasEvaluatedInitialUrl = true;
+
     if (isRecoveryError) {
-      scrubUrl();
-      return {
+      const parsed: RecoveryCallbackParams = {
         kind: 'error',
         errorCode: errorCode || error,
         errorDescription
       };
+      cachedRecoveryParams = parsed;
+      scrubUrl();
+      return parsed;
     }
 
     const isTokenRecovery =
@@ -108,34 +155,45 @@ export function extractAndScrubRecoveryParams(): RecoveryCallbackParams | null {
       (type === 'recovery' || (onResetPath && !type) || (!type && Boolean(refreshToken)));
 
     if (isTokenRecovery) {
-      scrubUrl();
-      return {
+      const parsed: RecoveryCallbackParams = {
         kind: 'tokens',
         accessToken,
         refreshToken: refreshToken || undefined
       };
+      cachedRecoveryParams = parsed;
+      scrubUrl();
+      return parsed;
     }
 
     if (tokenHash && (type === 'recovery' || onResetPath)) {
-      scrubUrl();
-      return {
+      const parsed: RecoveryCallbackParams = {
         kind: 'token_hash',
         tokenHash
       };
+      cachedRecoveryParams = parsed;
+      scrubUrl();
+      return parsed;
     }
 
     if (code && (type === 'recovery' || onResetPath)) {
-      scrubUrl();
-      return {
+      const parsed: RecoveryCallbackParams = {
         kind: 'code',
         code
       };
+      cachedRecoveryParams = parsed;
+      scrubUrl();
+      return parsed;
     }
 
     if (onResetPath) {
-      return { kind: 'empty' };
+      const parsed: RecoveryCallbackParams = { kind: 'empty' };
+      cachedRecoveryParams = parsed;
+      return parsed;
     }
 
+    if (!forceRefresh) {
+      cachedRecoveryParams = null;
+    }
     return null;
   } catch {
     return null;
@@ -266,52 +324,84 @@ function isJwtExpiredLocally(token: string): boolean {
   }
 }
 
-interface PublicSupabaseConfig {
-  configured: boolean;
-  supabaseUrl: string | null;
-  supabaseAnonKey: string | null;
-  useServerRecovery: boolean;
-}
-
-async function resolvePublicSupabaseConfig(): Promise<PublicSupabaseConfig> {
-  const env = (import.meta as any).env || {};
-  const viteUrl = typeof env.VITE_SUPABASE_URL === 'string' ? env.VITE_SUPABASE_URL.trim() : '';
-  const viteAnon = typeof env.VITE_SUPABASE_ANON_KEY === 'string' ? env.VITE_SUPABASE_ANON_KEY.trim() : '';
-
-  if (viteUrl && viteAnon) {
-    return {
-      configured: true,
-      supabaseUrl: viteUrl.replace(/\/+$/, ''),
-      supabaseAnonKey: viteAnon,
-      useServerRecovery: false
-    };
+/**
+ * Wraps an already-established Supabase Auth recovery session (for example from an
+ * `onAuthStateChange('PASSWORD_RECOVERY', session)` event) in a verified,
+ * strictly in-memory RecoverySessionHandle.
+ */
+export async function createRecoveryHandleFromClient(
+  client: SupabaseClient,
+  session: Session,
+  eventReceived: 'PASSWORD_RECOVERY' | 'SESSION_VERIFIED' = 'PASSWORD_RECOVERY'
+): Promise<
+  | { ok: true; handle: RecoverySessionHandle; maskedEmail?: string }
+  | { ok: false; message: string }
+> {
+  if (!session?.access_token) {
+    return { ok: false, message: mapRecoveryError('invalid token') };
   }
 
-  const res = await fetch('/api/auth/public-config', { cache: 'no-store' });
-  if (!res.ok) {
-    throw new Error('Unable to reach authentication service configuration.');
-  }
-  const data = await res.json();
-  return {
-    configured: Boolean(data?.configured),
-    supabaseUrl: data?.supabaseUrl || null,
-    supabaseAnonKey: data?.supabaseAnonKey || null,
-    useServerRecovery: Boolean(data?.useServerRecovery)
-  };
-}
+  let activeClient: SupabaseClient | null = client;
 
-function createEphemeralBrowserSupabaseClient(url: string, anonKey: string): SupabaseClient {
-  return createClient(url, anonKey, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-      detectSessionInUrl: false
+  try {
+    // Confirm live with Supabase Auth so already-used / revoked sessions are rejected immediately
+    const { data: userData, error: userErr } = await activeClient.auth.getUser(
+      session.access_token
+    );
+    if (userErr || !userData?.user) {
+      await activeClient.auth.signOut({ scope: 'local' }).catch(() => {});
+      activeClient = null;
+      return { ok: false, message: mapRecoveryError(userErr?.message) };
     }
-  });
+
+    const verifiedEmail = maskEmail(userData.user.email);
+
+    const handle: RecoverySessionHandle = {
+      mode: 'client',
+      maskedEmail: verifiedEmail,
+      eventReceived,
+      clear: () => {
+        const current = activeClient;
+        activeClient = null;
+        if (current) {
+          current.auth.signOut({ scope: 'local' }).catch(() => {});
+        }
+      },
+      updatePassword: async (newPassword: string) => {
+        if (!activeClient) {
+          return {
+            ok: false,
+            message: 'Your recovery session has expired or already been used. Please request a new link.'
+          };
+        }
+        try {
+          const { error: updateErr } = await activeClient.auth.updateUser({
+            password: newPassword
+          });
+          if (updateErr) {
+            return { ok: false, message: mapRecoveryError(updateErr.message) };
+          }
+
+          // Revoke recovery session and any prior sessions globally
+          await activeClient.auth.signOut({ scope: 'global' }).catch(() => {});
+          activeClient = null;
+          return { ok: true };
+        } catch (err: any) {
+          return { ok: false, message: mapRecoveryError(err?.message) };
+        }
+      }
+    };
+
+    return { ok: true, handle, maskedEmail: verifiedEmail };
+  } catch (err: any) {
+    activeClient = null;
+    return { ok: false, message: mapRecoveryError(err?.message) };
+  }
 }
 
 /**
  * Establishes and verifies an in-memory Supabase password recovery session.
+ * Subscribes to `onAuthStateChange` to observe `PASSWORD_RECOVERY` events.
  * Never persists recovery tokens to browser storage or writes them to logs.
  */
 export async function establishRecoverySession(
@@ -364,13 +454,27 @@ export async function establishRecoverySession(
 
   // Path 1: Direct browser Supabase Auth client (strictly in-memory, persistSession: false)
   if (!requiresServerFallback && config.supabaseAnonKey) {
-    let client: SupabaseClient | null = createEphemeralBrowserSupabaseClient(
-      config.supabaseUrl,
-      config.supabaseAnonKey
-    );
+    const client = createInMemorySupabaseClient(config.supabaseUrl, config.supabaseAnonKey, {
+      detectSessionInUrl: false
+    });
+
+    let sawPasswordRecoveryEvent = false;
+    const { data: authListener } = client.auth.onAuthStateChange((event: AuthChangeEvent) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        sawPasswordRecoveryEvent = true;
+      }
+    });
+
+    const cleanupListener = () => {
+      try {
+        authListener.subscription.unsubscribe();
+      } catch {
+        // Ignore teardown errors
+      }
+    };
 
     try {
-      let verifiedEmail: string | undefined;
+      let establishedSession: Session | null = null;
 
       if (params.kind === 'tokens' && params.accessToken && params.refreshToken) {
         const { data: sessionData, error: sessionErr } = await client.auth.setSession({
@@ -379,21 +483,10 @@ export async function establishRecoverySession(
         });
 
         if (sessionErr || !sessionData?.session?.access_token) {
-          client = null;
+          cleanupListener();
           return { ok: false, message: mapRecoveryError(sessionErr?.message) };
         }
-
-        // Confirm live with Supabase Auth so already-used / revoked sessions are rejected immediately
-        const { data: userData, error: userErr } = await client.auth.getUser(
-          sessionData.session.access_token
-        );
-        if (userErr || !userData?.user) {
-          await client.auth.signOut({ scope: 'local' }).catch(() => {});
-          client = null;
-          return { ok: false, message: mapRecoveryError(userErr?.message) };
-        }
-
-        verifiedEmail = maskEmail(userData.user.email);
+        establishedSession = sessionData.session;
       } else if (params.kind === 'token_hash' && params.tokenHash) {
         const { data: otpData, error: otpErr } = await client.auth.verifyOtp({
           token_hash: params.tokenHash,
@@ -401,65 +494,34 @@ export async function establishRecoverySession(
         });
 
         if (otpErr || !otpData?.session || !otpData?.user) {
-          client = null;
+          cleanupListener();
           return { ok: false, message: mapRecoveryError(otpErr?.message) };
         }
-
-        verifiedEmail = maskEmail(otpData.user.email);
+        establishedSession = otpData.session;
       } else if (params.kind === 'code' && params.code) {
         const { data: codeData, error: codeErr } = await client.auth.exchangeCodeForSession(
           params.code
         );
 
         if (codeErr || !codeData?.session || !codeData?.user) {
-          client = null;
+          cleanupListener();
           return { ok: false, message: mapRecoveryError(codeErr?.message) };
         }
-
-        verifiedEmail = maskEmail(codeData.user.email);
+        establishedSession = codeData.session;
       } else {
-        client = null;
+        cleanupListener();
         return { ok: false, message: mapRecoveryError('invalid token') };
       }
 
-      const handle: RecoverySessionHandle = {
-        mode: 'client',
-        maskedEmail: verifiedEmail,
-        clear: () => {
-          const active = client;
-          client = null;
-          if (active) {
-            active.auth.signOut({ scope: 'local' }).catch(() => {});
-          }
-        },
-        updatePassword: async (newPassword: string) => {
-          if (!client) {
-            return {
-              ok: false,
-              message: 'Your recovery session has expired or already been used. Please request a new link.'
-            };
-          }
-          try {
-            const { error: updateErr } = await client.auth.updateUser({
-              password: newPassword
-            });
-            if (updateErr) {
-              return { ok: false, message: mapRecoveryError(updateErr.message) };
-            }
+      cleanupListener();
 
-            // Revoke recovery session and any prior sessions globally
-            await client.auth.signOut({ scope: 'global' }).catch(() => {});
-            client = null;
-            return { ok: true };
-          } catch (err: any) {
-            return { ok: false, message: mapRecoveryError(err?.message) };
-          }
-        }
-      };
-
-      return { ok: true, handle, maskedEmail: verifiedEmail };
+      return await createRecoveryHandleFromClient(
+        client,
+        establishedSession,
+        sawPasswordRecoveryEvent ? 'PASSWORD_RECOVERY' : 'SESSION_VERIFIED'
+      );
     } catch (err: any) {
-      client = null;
+      cleanupListener();
       return { ok: false, message: mapRecoveryError(err?.message) };
     }
   }
@@ -502,6 +564,7 @@ export async function establishRecoverySession(
     const handle: RecoverySessionHandle = {
       mode: 'server',
       maskedEmail: masked,
+      eventReceived: 'SESSION_VERIFIED',
       clear: () => {
         memAccessToken = null;
         memRefreshToken = null;

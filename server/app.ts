@@ -26,7 +26,10 @@ function normalizeSupabaseUrl(raw?: string): string | undefined {
   try {
     const parsed = new URL(cleaned);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
-    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    const cleanedPath = parsed.pathname
+      .replace(/\/+$/, '')
+      .replace(/\/(rest|auth|storage|realtime)\/v1$/i, '');
+    return parsed.origin + cleanedPath;
   } catch {
     return undefined;
   }

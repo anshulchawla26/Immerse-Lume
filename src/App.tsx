@@ -63,15 +63,22 @@ import { AdminEnquiries } from './pages/admin/AdminEnquiries';
 import { AdminSupabase } from './pages/admin/AdminSupabase';
 import {
   RecoveryCallbackParams,
+  clearCachedRecoveryParams,
   extractAndScrubRecoveryParams,
   isPasswordResetPath
 } from './services/supabaseRecovery';
+import {
+  PasswordRecoveryEventPayload,
+  subscribeToPasswordRecovery
+} from './services/supabaseClient';
 
 export default function App() {
   // Detect and immediately scrub any Supabase password recovery tokens before first render
   const [recoveryParams, setRecoveryParams] = useState<RecoveryCallbackParams | null>(() =>
     extractAndScrubRecoveryParams()
   );
+  const [recoveryEventPayload, setRecoveryEventPayload] =
+    useState<PasswordRecoveryEventPayload | null>(null);
   const [currentPath, setCurrentPath] = useState<string>(() => {
     return window.location.pathname || '/';
   });
@@ -173,10 +180,24 @@ export default function App() {
       // Ignore URL parsing errors
     }
 
+    // Subscribe to Supabase Auth PASSWORD_RECOVERY events (even when landing on '/')
+    const unsubscribeRecovery = subscribeToPasswordRecovery((payload) => {
+      if (!isMounted) return;
+      try {
+        window.history.replaceState({}, '', '/reset-password');
+      } catch {
+        // Ignore history restrictions
+      }
+      setRecoveryEventPayload(payload);
+      setRecoveryParams(null);
+      setCurrentPath('/reset-password');
+    });
+
     // Handle same-tab navigation to a Supabase password recovery hash URL
     const handleHashChange = () => {
-      const detected = extractAndScrubRecoveryParams();
+      const detected = extractAndScrubRecoveryParams(true);
       if (detected) {
+        setRecoveryEventPayload(null);
         setRecoveryParams(detected);
         setCurrentPath('/reset-password');
       }
@@ -184,12 +205,15 @@ export default function App() {
 
     // Listen to popstate
     const handlePopState = () => {
-      const detected = extractAndScrubRecoveryParams();
+      const detected = extractAndScrubRecoveryParams(true);
       if (detected) {
+        setRecoveryEventPayload(null);
         setRecoveryParams(detected);
         setCurrentPath('/reset-password');
         return;
       }
+      clearCachedRecoveryParams();
+      setRecoveryEventPayload(null);
       setRecoveryParams(null);
       const path = window.location.pathname || '/';
       const searchParams = new URLSearchParams(window.location.search);
@@ -214,6 +238,7 @@ export default function App() {
     return () => {
       isMounted = false;
       setAuthFailureHandler(null);
+      unsubscribeRecovery();
       window.removeEventListener('hashchange', handleHashChange);
       window.removeEventListener('popstate', handlePopState);
     };
@@ -279,27 +304,34 @@ export default function App() {
   };
 
   // ---------------- PASSWORD RECOVERY ROUTE ----------------
-  if (recoveryParams !== null || isPasswordResetPath(currentPath)) {
+  if (recoveryParams !== null || recoveryEventPayload !== null || isPasswordResetPath(currentPath)) {
     return (
       <AdminResetPassword
         recoveryParams={recoveryParams || { kind: 'empty' }}
+        recoveryEventPayload={recoveryEventPayload}
         onSuccessRedirectToAdmin={() => {
           removeAuthToken();
+          clearCachedRecoveryParams();
           setAdminUser(null);
           setEnquiries([]);
           setMedia(INITIAL_MEDIA);
+          setRecoveryEventPayload(null);
           setRecoveryParams(null);
           setAdminLoginNotice('Your password has been updated. Please sign in with your new password.');
           window.history.replaceState({}, '', '/admin');
           setCurrentPath('/admin');
         }}
         onGoToAdmin={() => {
+          clearCachedRecoveryParams();
+          setRecoveryEventPayload(null);
           setRecoveryParams(null);
           setAdminLoginNotice(null);
           window.history.pushState({}, '', '/admin');
           setCurrentPath('/admin');
         }}
         onBackToWebsite={() => {
+          clearCachedRecoveryParams();
+          setRecoveryEventPayload(null);
           setRecoveryParams(null);
           setAdminLoginNotice(null);
           handleNavigate('/');

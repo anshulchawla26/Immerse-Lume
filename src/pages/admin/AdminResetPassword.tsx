@@ -2,9 +2,11 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   RecoveryCallbackParams,
   RecoverySessionHandle,
+  createRecoveryHandleFromClient,
   establishRecoverySession,
   validateNewPassword
 } from '../../services/supabaseRecovery';
+import { PasswordRecoveryEventPayload } from '../../services/supabaseClient';
 import {
   ArrowLeft,
   AlertCircle,
@@ -20,6 +22,7 @@ import {
 
 interface AdminResetPasswordProps {
   recoveryParams: RecoveryCallbackParams;
+  recoveryEventPayload?: PasswordRecoveryEventPayload | null;
   onSuccessRedirectToAdmin: () => void;
   onGoToAdmin: () => void;
   onBackToWebsite: () => void;
@@ -29,6 +32,7 @@ type ScreenState = 'verifying' | 'ready' | 'submitting' | 'success' | 'error';
 
 export const AdminResetPassword: React.FC<AdminResetPasswordProps> = ({
   recoveryParams,
+  recoveryEventPayload,
   onSuccessRedirectToAdmin,
   onGoToAdmin,
   onBackToWebsite
@@ -56,7 +60,15 @@ export const AdminResetPassword: React.FC<AdminResetPasswordProps> = ({
     setFatalError(null);
     setFormError(null);
 
-    establishRecoverySession(recoveryParams).then((result) => {
+    const verifyPromise = recoveryEventPayload
+      ? createRecoveryHandleFromClient(
+          recoveryEventPayload.client,
+          recoveryEventPayload.session,
+          'PASSWORD_RECOVERY'
+        )
+      : establishRecoverySession(recoveryParams);
+
+    verifyPromise.then((result) => {
       if (!active) {
         if (result.ok) result.handle.clear();
         return;
@@ -81,7 +93,7 @@ export const AdminResetPassword: React.FC<AdminResetPasswordProps> = ({
         redirectTimerRef.current = null;
       }
     };
-  }, [recoveryParams]);
+  }, [recoveryParams, recoveryEventPayload]);
 
   const validation = validateNewPassword(newPassword, confirmPassword);
 
@@ -154,17 +166,17 @@ export const AdminResetPassword: React.FC<AdminResetPasswordProps> = ({
       <div className="w-full max-w-md bg-[#242220] border border-[#33302C] p-8 md:p-10 shadow-2xl relative space-y-7">
         <div className="text-center space-y-2">
           <span className="text-[10px] uppercase tracking-[0.28em] text-[#DFC27D] font-medium block">
-            Executive Portal · Password Recovery
+            Immerse Lume · Executive Portal
           </span>
           <h1 className="font-serif text-3xl font-normal text-white tracking-wide">
-            IMMERSE LUME
+            Reset Your Password
           </h1>
           <p className="text-xs text-[#8A7E72] font-light">
             {state === 'success'
               ? 'Administrator Password Updated'
               : state === 'error'
               ? 'Recovery Link Unavailable'
-              : 'Set a New Administrator Password'}
+              : 'Choose a strong new password for your administrator account'}
           </p>
         </div>
 
