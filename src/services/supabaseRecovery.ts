@@ -1,6 +1,7 @@
 import { AuthChangeEvent, Session, SupabaseClient, User } from '@supabase/supabase-js';
 import {
   PublicSupabaseConfig,
+  SupabaseConfigError,
   createInMemorySupabaseClient,
   resolvePublicSupabaseConfig
 } from './supabaseClient';
@@ -338,7 +339,32 @@ export function buildRecoveryDiagnosticCode(meta?: RecoveryErrorMeta, fallbackRe
 }
 
 export function mapRecoveryError(rawCodeOrMessage?: string, meta?: RecoveryErrorMeta): string {
-  const lower = `${String(meta?.errorCode || '')} ${String(rawCodeOrMessage || '')}`.toLowerCase();
+  const code = String(meta?.errorCode || '').toLowerCase();
+  const lower = `${code} ${String(rawCodeOrMessage || '')}`.toLowerCase();
+
+  if (code === 'non_json_html') {
+    return 'The authentication configuration endpoint (/api/auth/public-config) returned an HTML page instead of JSON. Check Vercel API rewrites and deployment protection settings.';
+  }
+
+  if (code === 'non_json_response' || code === 'invalid_payload' || code === 'read_failed') {
+    return 'The authentication configuration endpoint (/api/auth/public-config) returned an invalid response. Please check your Vercel deployment logs.';
+  }
+
+  if (code === 'http_404') {
+    return 'The authentication configuration endpoint (/api/auth/public-config) was not found (HTTP 404). Verify that the API serverless function is deployed on Vercel.';
+  }
+
+  if (code === 'http_401' || code === 'http_403') {
+    return `Access to the authentication configuration endpoint was blocked (HTTP ${meta?.status || code.slice(5)}). Check Vercel Deployment Protection or proxy rules.`;
+  }
+
+  if (/^http_5\d\d$/.test(code)) {
+    return `The authentication configuration endpoint encountered a server error (HTTP ${meta?.status || code.slice(5)}). Please check your Vercel Function logs.`;
+  }
+
+  if (code === 'timeout' || lower.includes('timed out')) {
+    return 'Timed out while loading authentication configuration. Please check your connection and try again.';
+  }
 
   if (
     lower.includes('no suitable key or wrong key type') ||
@@ -358,6 +384,7 @@ export function mapRecoveryError(rawCodeOrMessage?: string, meta?: RecoveryError
   }
 
   if (
+    code === 'network' ||
     lower.includes('fetch failed') ||
     lower.includes('networkerror') ||
     lower.includes('failed to fetch') ||
@@ -458,6 +485,12 @@ function isJwtExpiredLocally(token: string): boolean {
 function classifyFailureReason(rawMessage?: string, errorCode?: string | null): string {
   const combined = `${errorCode || ''} ${rawMessage || ''}`.toLowerCase();
   if (errorCode) return sanitizeDiagnosticToken(errorCode);
+  const httpMatch = combined.match(/\bhttp[\s_:]+(\d{3})\b/);
+  if (httpMatch) return `http_${httpMatch[1]}`;
+  if (combined.includes('unexpected token') || combined.includes('invalid json') || combined.includes('not valid json')) {
+    return 'non_json_response';
+  }
+  if (combined.includes('html page instead of json')) return 'non_json_html';
   if (combined.includes('no suitable key') || combined.includes('pgrst301')) return 'wrong_url_path';
   if (combined.includes('invalid path specified') || combined.includes('pgrst205')) return 'invalid_url_path';
   if (combined.includes('invalid api key') || combined.includes('no api key')) return 'invalid_api_key';
@@ -465,7 +498,15 @@ function classifyFailureReason(rawMessage?: string, errorCode?: string | null): 
   if (combined.includes('refresh token is not valid') || combined.includes('refresh_token_not_found')) return 'invalid_refresh_token';
   if (combined.includes('signature is invalid') || combined.includes('bad_jwt')) return 'bad_jwt';
   if (combined.includes('expired')) return 'expired';
-  if (combined.includes('load failed') || combined.includes('failed to fetch') || combined.includes('fetch failed')) return 'network';
+  if (combined.includes('aborterror') || combined.includes('timed out') || combined.includes('timeout')) return 'timeout';
+  if (
+    combined.includes('load failed') ||
+    combined.includes('failed to fetch') ||
+    combined.includes('fetch failed') ||
+    combined.includes('networkerror')
+  ) {
+    return 'network';
+  }
   if (combined.includes('auth session missing')) return 'session_missing';
   return 'unclassified';
 }
@@ -659,19 +700,55 @@ export async function establishRecoverySession(
       targetOrigin: getOriginOnly(config.supabaseUrl),
       hasSafeAnonKey: Boolean(config.supabaseAnonKey),
       useServerRecovery: config.useServerRecovery,
-      urlWasNormalized: Boolean(config.urlWasNormalized)
+      urlWasNormalized: Boolean(config.urlWasNormalized),
+      configIssue: config.configIssue || null
     });
   } catch (err: any) {
-    const diagnosticCode = buildRecoveryDiagnosticCode({ stage: 'config' }, classifyFailureReason(err?.message));
-    logRecoveryDiagnostic('warn', 'config_resolved', { diagnosticCode, errorName: err?.name || null });
-    return { ok: false, message: mapRecoveryError(err?.message, { stage: 'config' }), diagnosticCode };
+    const cfgErr = err instanceof SupabaseConfigError ? err : null;
+    const errorCode = cfgErr?.code || err?.code || null;
+    const status = cfgErr?.status ?? (typeof err?.status === 'number' ? err.status : null);
+    const meta: RecoveryErrorMeta = {
+      stage: 'config',
+      errorCode,
+      status
+    };
+    const reason = classifyFailureReason(err?.message, errorCode);
+    const diagnosticCode = buildRecoveryDiagnosticCode(meta, reason);
+    logRecoveryDiagnostic('warn', 'config_resolved', {
+      diagnosticCode,
+      errorName: err?.name || null,
+      errorCode: errorCode ? sanitizeDiagnosticToken(errorCode) : null,
+      httpStatus: status,
+      contentType: cfgErr?.contentType || null
+    });
+    return {
+      ok: false,
+      message: mapRecoveryError(err?.message, { ...meta, errorCode: reason }),
+      diagnosticCode
+    };
   }
 
   if (!config.configured || !config.supabaseUrl) {
+    const issueCode = sanitizeDiagnosticToken(config.configIssue) || 'missing_supabase_url';
+    const diagnosticCode = `config:${issueCode}`;
+    logRecoveryDiagnostic('warn', 'config_incomplete', {
+      diagnosticCode,
+      configured: config.configured,
+      hasUrl: Boolean(config.supabaseUrl),
+      hasSafeAnonKey: Boolean(config.supabaseAnonKey)
+    });
+    const issueMessage =
+      issueCode === 'invalid_supabase_url'
+        ? 'The configured SUPABASE_URL is not a valid URL. Check your deployment environment variables.'
+        : issueCode === 'missing_api_key'
+        ? 'Supabase API keys are missing on the server. Check SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY.'
+        : issueCode === 'server_config_exception'
+        ? 'The server failed to read Supabase configuration. Check your Vercel Function logs.'
+        : 'Supabase authentication is not configured for this environment.';
     return {
       ok: false,
-      message: 'Supabase authentication is not configured for this environment.',
-      diagnosticCode: 'config:missing_supabase_url'
+      message: issueMessage,
+      diagnosticCode
     };
   }
 

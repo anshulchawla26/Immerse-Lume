@@ -109,21 +109,57 @@ function isSafePublicAnonKey(candidate?: string, serviceRoleKey?: string): boole
   return false;
 }
 
+type PublicConfigIssue =
+  | 'missing_supabase_url'
+  | 'invalid_supabase_url'
+  | 'missing_api_key'
+  | 'server_config_exception'
+  | null;
+
 function getSafePublicSupabaseConfig() {
-  const supabaseUrl = normalizeSupabaseUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL);
+  const rawUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
+  const supabaseUrl = normalizeSupabaseUrl(rawUrl);
   const serviceRoleKey = normalizeSecretEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  const fallbackKey = normalizeSecretEnv(process.env.SUPABASE_KEY);
   const candidates = [
     normalizeSecretEnv(process.env.SUPABASE_ANON_KEY),
     normalizeSecretEnv(process.env.VITE_SUPABASE_ANON_KEY),
-    normalizeSecretEnv(process.env.SUPABASE_KEY)
+    fallbackKey
   ];
   const safeAnonKey = candidates.find((k) => isSafePublicAnonKey(k, serviceRoleKey)) || null;
-  const configured = isSupabaseConfigured();
+  const hasServerServiceKey = Boolean(
+    serviceRoleKey || (fallbackKey && !isSafePublicAnonKey(fallbackKey, serviceRoleKey))
+  );
+  const serverConfigured = isSupabaseConfigured();
+  const configured = Boolean(supabaseUrl && (safeAnonKey || hasServerServiceKey || serverConfigured));
+
+  let configIssue: PublicConfigIssue = null;
+  if (!rawUrl || !rawUrl.trim()) {
+    configIssue = 'missing_supabase_url';
+  } else if (!supabaseUrl) {
+    configIssue = 'invalid_supabase_url';
+  } else if (!safeAnonKey && !hasServerServiceKey && !serverConfigured) {
+    configIssue = 'missing_api_key';
+  }
+
+  let urlWasNormalized = false;
+  if (rawUrl && supabaseUrl) {
+    try {
+      const parsedRaw = new URL(rawUrl.trim().replace(/^['"]+|['"]+$/g, ''));
+      const rawOriginAndPath = parsedRaw.origin + parsedRaw.pathname.replace(/\/+$/, '');
+      urlWasNormalized = rawOriginAndPath !== supabaseUrl;
+    } catch {
+      urlWasNormalized = false;
+    }
+  }
+
   return {
     configured,
     supabaseUrl: configured && supabaseUrl ? supabaseUrl : null,
     supabaseAnonKey: configured && supabaseUrl ? safeAnonKey : null,
-    useServerRecovery: Boolean(configured && supabaseUrl && !safeAnonKey)
+    useServerRecovery: Boolean(configured && supabaseUrl && !safeAnonKey),
+    urlWasNormalized,
+    configIssue
   };
 }
 
@@ -1589,7 +1625,22 @@ app.post('/api/auth/change-password', authenticateAdmin, requireSuperAdmin, hand
 
 // Safe public Supabase configuration for client-side password recovery (NEVER exposes service_role or secret keys)
 app.get('/api/auth/public-config', (_req: Request, res: Response) => {
-  return res.json(getSafePublicSupabaseConfig());
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  try {
+    return res.status(200).json(getSafePublicSupabaseConfig());
+  } catch (err: any) {
+    console.warn('[PasswordRecovery] Failed to build public Supabase config:', {
+      errorName: err?.name || 'Error'
+    });
+    return res.status(500).json({
+      configured: false,
+      supabaseUrl: null,
+      supabaseAnonKey: null,
+      useServerRecovery: false,
+      configIssue: 'server_config_exception'
+    });
+  }
 });
 
 // Server-side Supabase recovery verification fallback (used when only service_role key is configured or access_token-only link)

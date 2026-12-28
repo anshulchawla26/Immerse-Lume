@@ -7,6 +7,29 @@ export interface PublicSupabaseConfig {
   useServerRecovery: boolean;
   source?: 'vite_env' | 'public_config_api';
   urlWasNormalized?: boolean;
+  configIssue?: string | null;
+}
+
+export class SupabaseConfigError extends Error {
+  code: string;
+  status?: number;
+  contentType?: string | null;
+
+  constructor(
+    message: string,
+    options: { code: string; status?: number; contentType?: string | null }
+  ) {
+    super(message);
+    this.name = 'SupabaseConfigError';
+    this.code = options.code;
+    this.status = options.status;
+    this.contentType = options.contentType;
+  }
+}
+
+function sanitizeMimeType(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  return raw.split(';')[0].trim().toLowerCase().slice(0, 64) || null;
 }
 
 /**
@@ -92,7 +115,8 @@ export function getSyncViteSupabaseConfig(): PublicSupabaseConfig | null {
       supabaseAnonKey: viteAnon,
       useServerRecovery: false,
       source: 'vite_env',
-      urlWasNormalized: normalized.strippedSubpath
+      urlWasNormalized: normalized.strippedSubpath,
+      configIssue: null
     };
   }
   return null;
@@ -109,27 +133,100 @@ export async function resolvePublicSupabaseConfig(): Promise<PublicSupabaseConfi
   if (syncCfg) return syncCfg;
 
   if (!cachedConfigPromise) {
-    cachedConfigPromise = fetch('/api/auth/public-config', { cache: 'no-store' })
-      .then(async (res) => {
-        if (!res.ok) {
-          throw new Error(`Unable to reach authentication service configuration (HTTP ${res.status}).`);
+    cachedConfigPromise = (async () => {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+
+      let res: Response;
+      try {
+        res = await fetch('/api/auth/public-config', {
+          cache: 'no-store',
+          headers: { Accept: 'application/json' },
+          ...(controller ? { signal: controller.signal } : {})
+        });
+      } catch (err: any) {
+        const name = String(err?.name || '');
+        const msg = String(err?.message || '').toLowerCase();
+        if (name === 'AbortError' || msg.includes('abort') || msg.includes('timeout')) {
+          throw new SupabaseConfigError(
+            'Timed out while loading authentication service configuration.',
+            { code: 'timeout' }
+          );
         }
-        const data = await res.json();
-        const safeAnon = isSafeBrowserAnonKey(data?.supabaseAnonKey) ? data.supabaseAnonKey : null;
-        const normalized = normalizeBrowserSupabaseUrl(data?.supabaseUrl);
-        return {
-          configured: Boolean(data?.configured),
-          supabaseUrl: normalized.url,
-          supabaseAnonKey: safeAnon,
-          useServerRecovery: Boolean(data?.useServerRecovery) || !safeAnon,
-          source: 'public_config_api' as const,
-          urlWasNormalized: normalized.strippedSubpath
-        };
-      })
-      .catch((err) => {
+        throw new SupabaseConfigError(
+          'Unable to reach the authentication configuration endpoint.',
+          { code: 'network' }
+        );
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+
+      const contentType = sanitizeMimeType(res.headers?.get?.('content-type'));
+
+      if (!res.ok) {
+        throw new SupabaseConfigError(
+          `Authentication configuration endpoint returned HTTP ${res.status}.`,
+          { code: `http_${res.status}`, status: res.status, contentType }
+        );
+      }
+
+      let rawBody: string;
+      try {
+        rawBody = await res.text();
+      } catch {
+        throw new SupabaseConfigError(
+          'Failed to read authentication configuration response.',
+          { code: 'read_failed', status: res.status, contentType }
+        );
+      }
+
+      const trimmedBody = rawBody.trim();
+      const looksLikeHtml =
+        contentType === 'text/html' || /^<!doctype|^<html/i.test(trimmedBody);
+
+      if (looksLikeHtml) {
+        throw new SupabaseConfigError(
+          'The authentication configuration endpoint returned an HTML page instead of JSON.',
+          { code: 'non_json_html', status: res.status, contentType }
+        );
+      }
+
+      let data: any;
+      try {
+        data = trimmedBody ? JSON.parse(trimmedBody) : null;
+      } catch {
+        throw new SupabaseConfigError(
+          'The authentication configuration endpoint returned invalid JSON.',
+          { code: 'non_json_response', status: res.status, contentType }
+        );
+      }
+
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new SupabaseConfigError(
+          'The authentication configuration endpoint returned an unexpected payload.',
+          { code: 'invalid_payload', status: res.status, contentType }
+        );
+      }
+
+      const safeAnon = isSafeBrowserAnonKey(data?.supabaseAnonKey) ? data.supabaseAnonKey : null;
+      const normalized = normalizeBrowserSupabaseUrl(data?.supabaseUrl);
+      const resolved: PublicSupabaseConfig = {
+        configured: Boolean(data?.configured),
+        supabaseUrl: normalized.url,
+        supabaseAnonKey: safeAnon,
+        useServerRecovery: Boolean(data?.useServerRecovery) || !safeAnon,
+        source: 'public_config_api' as const,
+        urlWasNormalized: Boolean(data?.urlWasNormalized) || normalized.strippedSubpath,
+        configIssue: typeof data?.configIssue === 'string' ? data.configIssue : null
+      };
+      if (!resolved.configured || !resolved.supabaseUrl) {
         cachedConfigPromise = null;
-        throw err;
-      });
+      }
+      return resolved;
+    })().catch((err) => {
+      cachedConfigPromise = null;
+      throw err;
+    });
   }
 
   return cachedConfigPromise;
